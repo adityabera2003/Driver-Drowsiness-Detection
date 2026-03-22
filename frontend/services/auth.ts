@@ -39,6 +39,7 @@ const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const PHONE_REGEX = /^[0-9]{10}$/;
 const DOB_REGEX =
   /^(0[1-9]|[12][0-9]|3[01])\/(0[1-9]|1[0-2])\/(19|20)\d\d$/;
+const DEFAULT_API_BASE_URL = "https://safedrive-backend-hy2b.onrender.com/api";
 
 export function validateLoginInput({
   email,
@@ -121,7 +122,7 @@ function getApiBaseUrl() {
     return `http://${host}:5000/api`;
   }
 
-  return "http://127.0.0.1:5000/api";
+  return DEFAULT_API_BASE_URL;
 }
 
 async function parseApiResponse<T>(response: Response): Promise<T> {
