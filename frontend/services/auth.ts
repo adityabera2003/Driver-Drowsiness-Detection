@@ -37,6 +37,13 @@ export type UserProfile = {
   updated_at: string;
 };
 
+export type UpdateProfileInput = {
+  name: string;
+  dob: string;
+  phone: string;
+  emergency: string;
+};
+
 type AuthApiResponse = {
   message: string;
   token: string;
@@ -102,6 +109,30 @@ export function validateRegisterInput(input: RegisterInput): string | null {
 
   if (!input.agree) {
     return "Accept Terms & Conditions";
+  }
+
+  return null;
+}
+
+export function validateProfileInput(input: UpdateProfileInput): string | null {
+  if (!input.name || !input.dob || !input.phone || !input.emergency) {
+    return "Fill all fields";
+  }
+
+  if (!DOB_REGEX.test(input.dob)) {
+    return "Enter DOB in DD/MM/YYYY format";
+  }
+
+  if (!PHONE_REGEX.test(input.phone)) {
+    return "Phone must be 10 digits";
+  }
+
+  if (!PHONE_REGEX.test(input.emergency)) {
+    return "Emergency contact must be 10 digits";
+  }
+
+  if (input.phone === input.emergency) {
+    return "Emergency number cannot be same as your number";
   }
 
   return null;
@@ -222,6 +253,55 @@ export async function fetchCurrentUser() {
   ]);
 
   return payload.user;
+}
+
+export async function updateCurrentUser(input: UpdateProfileInput) {
+  const token = await getStoredToken();
+  if (!token) {
+    throw new Error("Authentication token not found");
+  }
+
+  const response = await fetch(`${getApiBaseUrl()}/auth/me`, {
+    method: "PUT",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify({
+      name: input.name,
+      dob: input.dob,
+      phone: input.phone,
+      emergency: input.emergency,
+    }),
+  });
+
+  const payload = await parseApiResponse<{ message: string; user: UserProfile }>(response);
+
+  await AsyncStorage.multiSet([
+    [STORAGE_KEYS.name, payload.user.name],
+    [STORAGE_KEYS.dob, payload.user.dob ?? ""],
+    [STORAGE_KEYS.phone, payload.user.phone ?? ""],
+    [STORAGE_KEYS.emergencyContact, payload.user.emergency_contact ?? ""],
+  ]);
+
+  return payload.user;
+}
+
+export async function deleteCurrentUser() {
+  const token = await getStoredToken();
+  if (!token) {
+    throw new Error("Authentication token not found");
+  }
+
+  const response = await fetch(`${getApiBaseUrl()}/auth/me`, {
+    method: "DELETE",
+    headers: {
+      Authorization: `Bearer ${token}`,
+    },
+  });
+
+  await parseApiResponse<{ message: string }>(response);
+  await signOut();
 }
 
 export async function getStoredUserProfile() {

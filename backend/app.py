@@ -121,6 +121,49 @@ def create_app() -> Flask:
     def me():
         return jsonify({"user": serialize_user(g.current_user)})
 
+    @app.put("/api/auth/me")
+    @token_required
+    def update_me():
+        payload = request.get_json(silent=True) or {}
+        name = (payload.get("name") or "").strip()
+        dob = (payload.get("dob") or "").strip()
+        phone = (payload.get("phone") or "").strip()
+        emergency_contact = (payload.get("emergency") or payload.get("emergency_contact") or "").strip()
+
+        if not name or not dob or not phone or not emergency_contact:
+            return jsonify({
+                "error": "Name, DOB, phone, and emergency contact are required"
+            }), 400
+
+        db = get_db()
+        db.execute(
+            """
+            UPDATE users
+            SET name = ?, dob = ?, phone = ?, emergency_contact = ?, updated_at = ?
+            WHERE id = ?
+            """,
+            (
+                name,
+                dob,
+                phone,
+                emergency_contact,
+                utc_now(),
+                g.current_user["id"],
+            ),
+        )
+        db.commit()
+
+        updated_user = get_user_by_id(g.current_user["id"])
+        return jsonify({"message": "Profile updated successfully", "user": serialize_user(updated_user)})
+
+    @app.delete("/api/auth/me")
+    @token_required
+    def delete_me():
+        db = get_db()
+        db.execute("DELETE FROM users WHERE id = ?", (g.current_user["id"],))
+        db.commit()
+        return jsonify({"message": "Account deleted successfully"})
+
     @app.post("/api/auth/change-password")
     @token_required
     def change_password():
