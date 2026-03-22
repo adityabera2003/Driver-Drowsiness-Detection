@@ -1,0 +1,13 @@
+services:
+  - type: web
+    name: driver-drowsiness-backend
+    env: python
+    rootDir: backend
+    buildCommand: pip install -r requirements.txt
+    startCommand: gunicorn app:app
+    healthCheckPath: /api/health
+    envVars:
+      - key: SECRET_KEY
+        generateValue: true
+      - key: JWT_EXPIRY_HOURS
+        value: "24"
