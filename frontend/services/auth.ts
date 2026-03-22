@@ -6,6 +6,9 @@ const STORAGE_KEYS = {
   identifier: "userIdentifier",
   name: "userName",
   token: "authToken",
+  dob: "userDob",
+  phone: "userPhone",
+  emergencyContact: "userEmergencyContact",
 };
 
 export type LoginInput = {
@@ -23,16 +26,21 @@ export type RegisterInput = {
   agree: boolean;
 };
 
+export type UserProfile = {
+  id: number;
+  name: string;
+  dob: string | null;
+  phone: string | null;
+  email: string;
+  emergency_contact: string | null;
+  created_at: string;
+  updated_at: string;
+};
+
 type AuthApiResponse = {
   message: string;
   token: string;
-  user: {
-    id: number;
-    name: string;
-    email: string;
-    created_at: string;
-    updated_at: string;
-  };
+  user: UserProfile;
 };
 
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
@@ -145,7 +153,14 @@ async function persistSession(payload: AuthApiResponse) {
     [STORAGE_KEYS.identifier, payload.user.email],
     [STORAGE_KEYS.name, payload.user.name],
     [STORAGE_KEYS.token, payload.token],
+    [STORAGE_KEYS.dob, payload.user.dob ?? ""],
+    [STORAGE_KEYS.phone, payload.user.phone ?? ""],
+    [STORAGE_KEYS.emergencyContact, payload.user.emergency_contact ?? ""],
   ]);
+}
+
+async function getStoredToken() {
+  return AsyncStorage.getItem(STORAGE_KEYS.token);
 }
 
 export async function signIn({ email, password }: LoginInput) {
@@ -172,13 +187,60 @@ export async function signUp(input: RegisterInput) {
     },
     body: JSON.stringify({
       name: input.name,
+      dob: input.dob,
+      phone: input.phone,
       email: input.email,
+      emergency: input.emergency,
       password: input.password,
     }),
   });
 
   const payload = await parseApiResponse<AuthApiResponse>(response);
   await persistSession(payload);
+}
+
+export async function fetchCurrentUser() {
+  const token = await getStoredToken();
+  if (!token) {
+    throw new Error("Authentication token not found");
+  }
+
+  const response = await fetch(`${getApiBaseUrl()}/auth/me`, {
+    headers: {
+      Authorization: `Bearer ${token}`,
+    },
+  });
+
+  const payload = await parseApiResponse<{ user: UserProfile }>(response);
+
+  await AsyncStorage.multiSet([
+    [STORAGE_KEYS.identifier, payload.user.email],
+    [STORAGE_KEYS.name, payload.user.name],
+    [STORAGE_KEYS.dob, payload.user.dob ?? ""],
+    [STORAGE_KEYS.phone, payload.user.phone ?? ""],
+    [STORAGE_KEYS.emergencyContact, payload.user.emergency_contact ?? ""],
+  ]);
+
+  return payload.user;
+}
+
+export async function getStoredUserProfile() {
+  const entries = await AsyncStorage.multiGet([
+    STORAGE_KEYS.name,
+    STORAGE_KEYS.identifier,
+    STORAGE_KEYS.dob,
+    STORAGE_KEYS.phone,
+    STORAGE_KEYS.emergencyContact,
+  ]);
+  const values = Object.fromEntries(entries);
+
+  return {
+    name: values[STORAGE_KEYS.name] || "Driver",
+    email: values[STORAGE_KEYS.identifier] || "",
+    dob: values[STORAGE_KEYS.dob] || "Not set",
+    phone: values[STORAGE_KEYS.phone] || "Not set",
+    emergencyContact: values[STORAGE_KEYS.emergencyContact] || "Not set",
+  };
 }
 
 export async function isAuthenticated() {
