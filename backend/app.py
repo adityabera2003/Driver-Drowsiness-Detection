@@ -128,6 +128,13 @@ def create_app() -> Flask:
 
     return app
 
+    @app.get("/api/users")
+    def get_users():
+      db = get_db()
+      users = db.execute("SELECT id, name, email, created_at FROM users").fetchall()
+
+      return jsonify([dict(user) for user in users])
+
 
 def get_db() -> sqlite3.Connection:
     if "db" not in g:
