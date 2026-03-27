@@ -13,7 +13,7 @@ import { LinearGradient } from "expo-linear-gradient";
 import { Ionicons } from "@expo/vector-icons";
 import { Link, Stack, useRouter } from "expo-router";
 
-import { isAuthenticated, signIn, validateLoginInput } from "@/services/auth";
+import { isAuthenticated, signIn, validateLoginInput } from "../services/auth";
 
 export default function LoginScreen() {
   const router = useRouter();
@@ -45,7 +45,7 @@ export default function LoginScreen() {
   useEffect(() => {
     const checkLogin = async () => {
       if (await isAuthenticated()) {
-        router.replace("/dashboard");
+        router.replace("/home");
       }
     };
 
@@ -63,7 +63,7 @@ export default function LoginScreen() {
     try {
       setSubmitting(true);
       await signIn({ email: normalizedEmail, password });
-      router.replace("/dashboard");
+      router.replace("/home");
     } catch (requestError) {
       Alert.alert(
         "Login failed",
@@ -140,7 +140,7 @@ export default function LoginScreen() {
             </Link>
 
             <TouchableOpacity
-              onPress={() => router.replace("/dashboard")}
+              onPress={() => router.replace("/home")}
               style={styles.linkButton}
             >
               <Text style={styles.linkText}>Continue as Guest</Text>
@@ -224,3 +224,5 @@ const styles = StyleSheet.create({
     textDecorationLine: "underline",
   },
 });
+
+

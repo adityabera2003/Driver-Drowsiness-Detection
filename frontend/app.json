@@ -17,8 +17,6 @@
     "android": {
       "permissions": [
         "android.permission.CAMERA",
-        "android.permission.VIBRATE",
-        "android.permission.CAMERA",
         "android.permission.VIBRATE"
       ],
       "adaptiveIcon": {
@@ -44,7 +42,8 @@
           "enableMicrophonePermission": false
         }
       ],
-      "react-native-fast-tflite",
+     
+    
       [
         "expo-splash-screen",
         {
@@ -61,6 +60,12 @@
     "experiments": {
       "typedRoutes": true,
       "reactCompiler": true
+    },
+    "extra": {
+      "router": {},
+      "eas": {
+        "projectId": "3b60e717-a8b6-4ea2-9960-8e30d174badc"
+      }
     }
   }
 }

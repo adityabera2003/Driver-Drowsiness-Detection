@@ -15,6 +15,11 @@ load_dotenv()
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DATABASE_PATH = os.path.join(BASE_DIR, "data", "app.db")
+USER_PROFILE_COLUMNS = {
+    "dob": "TEXT",
+    "phone": "TEXT",
+    "emergency_contact": "TEXT",
+}
 
 
 def create_app() -> Flask:
@@ -37,11 +42,16 @@ def create_app() -> Flask:
     def register():
         payload = request.get_json(silent=True) or {}
         name = (payload.get("name") or "").strip()
+        dob = (payload.get("dob") or "").strip()
+        phone = (payload.get("phone") or "").strip()
         email = (payload.get("email") or "").strip().lower()
+        emergency_contact = (payload.get("emergency") or payload.get("emergency_contact") or "").strip()
         password = payload.get("password") or ""
 
-        if not name or not email or not password:
-            return jsonify({"error": "Name, email, and password are required"}), 400
+        if not name or not dob or not phone or not email or not emergency_contact or not password:
+            return jsonify({
+                "error": "Name, DOB, phone, email, emergency contact, and password are required"
+            }), 400
 
         if len(password) < 8:
             return jsonify({"error": "Password must be at least 8 characters long"}), 400
@@ -60,10 +70,28 @@ def create_app() -> Flask:
 
         cursor = db.execute(
             """
-            INSERT INTO users (name, email, password_hash, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?)
+            INSERT INTO users (
+                name,
+                dob,
+                phone,
+                email,
+                emergency_contact,
+                password_hash,
+                created_at,
+                updated_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             """,
-            (name, email, password_hash, created_at, created_at),
+            (
+                name,
+                dob,
+                phone,
+                email,
+                emergency_contact,
+                password_hash,
+                created_at,
+                created_at,
+            ),
         )
         db.commit()
 
@@ -93,6 +121,49 @@ def create_app() -> Flask:
     def me():
         return jsonify({"user": serialize_user(g.current_user)})
 
+    @app.put("/api/auth/me")
+    @token_required
+    def update_me():
+        payload = request.get_json(silent=True) or {}
+        name = (payload.get("name") or "").strip()
+        dob = (payload.get("dob") or "").strip()
+        phone = (payload.get("phone") or "").strip()
+        emergency_contact = (payload.get("emergency") or payload.get("emergency_contact") or "").strip()
+
+        if not name or not dob or not phone or not emergency_contact:
+            return jsonify({
+                "error": "Name, DOB, phone, and emergency contact are required"
+            }), 400
+
+        db = get_db()
+        db.execute(
+            """
+            UPDATE users
+            SET name = ?, dob = ?, phone = ?, emergency_contact = ?, updated_at = ?
+            WHERE id = ?
+            """,
+            (
+                name,
+                dob,
+                phone,
+                emergency_contact,
+                utc_now(),
+                g.current_user["id"],
+            ),
+        )
+        db.commit()
+
+        updated_user = get_user_by_id(g.current_user["id"])
+        return jsonify({"message": "Profile updated successfully", "user": serialize_user(updated_user)})
+
+    @app.delete("/api/auth/me")
+    @token_required
+    def delete_me():
+        db = get_db()
+        db.execute("DELETE FROM users WHERE id = ?", (g.current_user["id"],))
+        db.commit()
+        return jsonify({"message": "Account deleted successfully"})
+
     @app.post("/api/auth/change-password")
     @token_required
     def change_password():
@@ -120,6 +191,14 @@ def create_app() -> Flask:
         updated_user = get_user_by_id(g.current_user["id"])
         return jsonify({"message": "Password updated successfully", "user": serialize_user(updated_user)})
 
+    @app.get("/api/users")
+    def get_users():
+        db = get_db()
+        users = db.execute(
+            "SELECT id, name, email, dob, phone, emergency_contact, created_at, updated_at FROM users"
+        ).fetchall()
+        return jsonify({"users": [serialize_user(user) for user in users]})
+
     @app.teardown_appcontext
     def close_connection(_exception):
         db = g.pop("db", None)
@@ -127,13 +206,6 @@ def create_app() -> Flask:
             db.close()
 
     return app
-
-    @app.get("/api/users")
-    def get_users():
-      db = get_db()
-      users = db.execute("SELECT id, name, email, created_at FROM users").fetchall()
-
-      return jsonify([dict(user) for user in users])
 
 
 def get_db() -> sqlite3.Connection:
@@ -151,20 +223,35 @@ def current_app_database() -> str:
 
 def init_db() -> None:
     db = sqlite3.connect(current_app_database())
+    db.row_factory = sqlite3.Row
     db.execute(
         """
         CREATE TABLE IF NOT EXISTS users (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             name TEXT NOT NULL,
+            dob TEXT,
+            phone TEXT,
             email TEXT NOT NULL UNIQUE,
+            emergency_contact TEXT,
             password_hash TEXT NOT NULL,
             created_at TEXT NOT NULL,
             updated_at TEXT NOT NULL
         )
         """
     )
+    ensure_user_columns(db)
     db.commit()
     db.close()
+
+
+def ensure_user_columns(db: sqlite3.Connection) -> None:
+    existing_columns = {
+        row["name"] for row in db.execute("PRAGMA table_info(users)").fetchall()
+    }
+
+    for column_name, column_type in USER_PROFILE_COLUMNS.items():
+        if column_name not in existing_columns:
+            db.execute(f"ALTER TABLE users ADD COLUMN {column_name} {column_type}")
 
 
 def get_user_by_email(email: str):
@@ -179,7 +266,10 @@ def serialize_user(user: sqlite3.Row) -> dict:
     return {
         "id": user["id"],
         "name": user["name"],
+        "dob": user["dob"],
+        "phone": user["phone"],
         "email": user["email"],
+        "emergency_contact": user["emergency_contact"],
         "created_at": user["created_at"],
         "updated_at": user["updated_at"],
     }

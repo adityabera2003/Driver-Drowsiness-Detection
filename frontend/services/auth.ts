@@ -6,6 +6,9 @@ const STORAGE_KEYS = {
   identifier: "userIdentifier",
   name: "userName",
   token: "authToken",
+  dob: "userDob",
+  phone: "userPhone",
+  emergencyContact: "userEmergencyContact",
 };
 
 export type LoginInput = {
@@ -23,16 +26,28 @@ export type RegisterInput = {
   agree: boolean;
 };
 
+export type UserProfile = {
+  id: number;
+  name: string;
+  dob: string | null;
+  phone: string | null;
+  email: string;
+  emergency_contact: string | null;
+  created_at: string;
+  updated_at: string;
+};
+
+export type UpdateProfileInput = {
+  name: string;
+  dob: string;
+  phone: string;
+  emergency: string;
+};
+
 type AuthApiResponse = {
   message: string;
   token: string;
-  user: {
-    id: number;
-    name: string;
-    email: string;
-    created_at: string;
-    updated_at: string;
-  };
+  user: UserProfile;
 };
 
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
@@ -99,6 +114,30 @@ export function validateRegisterInput(input: RegisterInput): string | null {
   return null;
 }
 
+export function validateProfileInput(input: UpdateProfileInput): string | null {
+  if (!input.name || !input.dob || !input.phone || !input.emergency) {
+    return "Fill all fields";
+  }
+
+  if (!DOB_REGEX.test(input.dob)) {
+    return "Enter DOB in DD/MM/YYYY format";
+  }
+
+  if (!PHONE_REGEX.test(input.phone)) {
+    return "Phone must be 10 digits";
+  }
+
+  if (!PHONE_REGEX.test(input.emergency)) {
+    return "Emergency contact must be 10 digits";
+  }
+
+  if (input.phone === input.emergency) {
+    return "Emergency number cannot be same as your number";
+  }
+
+  return null;
+}
+
 function getApiBaseUrl() {
   const configuredUrl = process.env.EXPO_PUBLIC_API_BASE_URL?.trim();
   if (configuredUrl) {
@@ -145,7 +184,14 @@ async function persistSession(payload: AuthApiResponse) {
     [STORAGE_KEYS.identifier, payload.user.email],
     [STORAGE_KEYS.name, payload.user.name],
     [STORAGE_KEYS.token, payload.token],
+    [STORAGE_KEYS.dob, payload.user.dob ?? ""],
+    [STORAGE_KEYS.phone, payload.user.phone ?? ""],
+    [STORAGE_KEYS.emergencyContact, payload.user.emergency_contact ?? ""],
   ]);
+}
+
+async function getStoredToken() {
+  return AsyncStorage.getItem(STORAGE_KEYS.token);
 }
 
 export async function signIn({ email, password }: LoginInput) {
@@ -172,13 +218,109 @@ export async function signUp(input: RegisterInput) {
     },
     body: JSON.stringify({
       name: input.name,
+      dob: input.dob,
+      phone: input.phone,
       email: input.email,
+      emergency: input.emergency,
       password: input.password,
     }),
   });
 
   const payload = await parseApiResponse<AuthApiResponse>(response);
   await persistSession(payload);
+}
+
+export async function fetchCurrentUser() {
+  const token = await getStoredToken();
+  if (!token) {
+    throw new Error("Authentication token not found");
+  }
+
+  const response = await fetch(`${getApiBaseUrl()}/auth/me`, {
+    headers: {
+      Authorization: `Bearer ${token}`,
+    },
+  });
+
+  const payload = await parseApiResponse<{ user: UserProfile }>(response);
+
+  await AsyncStorage.multiSet([
+    [STORAGE_KEYS.identifier, payload.user.email],
+    [STORAGE_KEYS.name, payload.user.name],
+    [STORAGE_KEYS.dob, payload.user.dob ?? ""],
+    [STORAGE_KEYS.phone, payload.user.phone ?? ""],
+    [STORAGE_KEYS.emergencyContact, payload.user.emergency_contact ?? ""],
+  ]);
+
+  return payload.user;
+}
+
+export async function updateCurrentUser(input: UpdateProfileInput) {
+  const token = await getStoredToken();
+  if (!token) {
+    throw new Error("Authentication token not found");
+  }
+
+  const response = await fetch(`${getApiBaseUrl()}/auth/me`, {
+    method: "PUT",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify({
+      name: input.name,
+      dob: input.dob,
+      phone: input.phone,
+      emergency: input.emergency,
+    }),
+  });
+
+  const payload = await parseApiResponse<{ message: string; user: UserProfile }>(response);
+
+  await AsyncStorage.multiSet([
+    [STORAGE_KEYS.name, payload.user.name],
+    [STORAGE_KEYS.dob, payload.user.dob ?? ""],
+    [STORAGE_KEYS.phone, payload.user.phone ?? ""],
+    [STORAGE_KEYS.emergencyContact, payload.user.emergency_contact ?? ""],
+  ]);
+
+  return payload.user;
+}
+
+export async function deleteCurrentUser() {
+  const token = await getStoredToken();
+  if (!token) {
+    throw new Error("Authentication token not found");
+  }
+
+  const response = await fetch(`${getApiBaseUrl()}/auth/me`, {
+    method: "DELETE",
+    headers: {
+      Authorization: `Bearer ${token}`,
+    },
+  });
+
+  await parseApiResponse<{ message: string }>(response);
+  await signOut();
+}
+
+export async function getStoredUserProfile() {
+  const entries = await AsyncStorage.multiGet([
+    STORAGE_KEYS.name,
+    STORAGE_KEYS.identifier,
+    STORAGE_KEYS.dob,
+    STORAGE_KEYS.phone,
+    STORAGE_KEYS.emergencyContact,
+  ]);
+  const values = Object.fromEntries(entries);
+
+  return {
+    name: values[STORAGE_KEYS.name] || "Driver",
+    email: values[STORAGE_KEYS.identifier] || "",
+    dob: values[STORAGE_KEYS.dob] || "Not set",
+    phone: values[STORAGE_KEYS.phone] || "Not set",
+    emergencyContact: values[STORAGE_KEYS.emergencyContact] || "Not set",
+  };
 }
 
 export async function isAuthenticated() {
