@@ -151,7 +151,7 @@ export default function LoginScreen() {
     </>
   );
 }
-
+//Style section
 const styles = StyleSheet.create({
   container: {
     flex: 1,
