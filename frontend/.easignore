@@ -1,0 +1,12 @@
+node_modules
+android/build
+android/.gradle
+android/app/build
+android/.cxx
+.git
+.gitignore
+*.log
+*.tmp
+dist
+build
+.cache

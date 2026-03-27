@@ -8,10 +8,15 @@ import {
 } from "react-native";
 import { Ionicons } from "@expo/vector-icons";
 
+type AnimatedPasswordInputProps = {
+  value: string;
+  onChangeText: (value: string) => void;
+};
+
 export default function AnimatedPasswordInput({
   value,
   onChangeText,
-}) {
+}: AnimatedPasswordInputProps) {
   const [secure, setSecure] = useState(true);
   const scaleAnim = useRef(new Animated.Value(1)).current;
 

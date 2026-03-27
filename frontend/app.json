@@ -42,7 +42,8 @@
           "enableMicrophonePermission": false
         }
       ],
-      "react-native-fast-tflite",
+     
+    
       [
         "expo-splash-screen",
         {

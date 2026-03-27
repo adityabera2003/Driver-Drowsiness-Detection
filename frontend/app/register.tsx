@@ -18,7 +18,7 @@ import {
   isAuthenticated,
   signUp,
   validateRegisterInput,
-} from "@/services/auth";
+} from "../services/auth";
 
 export default function RegisterScreen() {
   const router = useRouter();
@@ -55,7 +55,7 @@ export default function RegisterScreen() {
   useEffect(() => {
     const checkLogin = async () => {
       if (await isAuthenticated()) {
-        router.replace("/dashboard");
+        router.replace("/home");
       }
     };
 
@@ -106,7 +106,7 @@ export default function RegisterScreen() {
         password,
         agree,
       });
-      router.replace("/dashboard");
+      router.replace("/home");
     } catch (requestError) {
       Alert.alert(
         "Registration failed",
@@ -312,3 +312,5 @@ const styles = StyleSheet.create({
     textDecorationLine: "underline",
   },
 });
+
+
