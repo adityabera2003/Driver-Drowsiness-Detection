@@ -1,6 +1,9 @@
 import os
+import random
+import smtplib
 import sqlite3
 from datetime import datetime, timedelta, timezone
+from email.mime.text import MIMEText
 from functools import wraps
 
 import jwt
@@ -20,6 +23,9 @@ USER_PROFILE_COLUMNS = {
     "phone": "TEXT",
     "emergency_contact": "TEXT",
 }
+OTP_EXPIRY_MINUTES = 10
+otp_store: dict[str, dict[str, str]] = {}
+verified_users: dict[str, str] = {}
 
 
 def create_app() -> Flask:
@@ -27,6 +33,7 @@ def create_app() -> Flask:
     app.config["SECRET_KEY"] = os.getenv("SECRET_KEY", "change-this-in-production")
     app.config["JWT_EXPIRY_HOURS"] = int(os.getenv("JWT_EXPIRY_HOURS", "24"))
     app.config["DATABASE"] = os.getenv("DATABASE_PATH", DATABASE_PATH)
+    app.config["OTP_DEBUG"] = os.getenv("OTP_DEBUG", "false").strip().lower() == "true"
 
     os.makedirs(os.path.dirname(app.config["DATABASE"]), exist_ok=True)
     CORS(app, resources={r"/api/*": {"origins": "*"}})
@@ -191,6 +198,109 @@ def create_app() -> Flask:
         updated_user = get_user_by_id(g.current_user["id"])
         return jsonify({"message": "Password updated successfully", "user": serialize_user(updated_user)})
 
+    @app.post("/api/auth/forgot-password")
+    def forgot_password():
+        cleanup_otp_state()
+
+        payload = request.get_json(silent=True) or {}
+        email = (payload.get("email") or "").strip().lower()
+
+        if not email:
+            return jsonify({"error": "Email is required"}), 400
+
+        user = get_user_by_email(email)
+        if not user:
+            return jsonify({"error": "User not found"}), 404
+
+        otp = f"{random.randint(100000, 999999):06d}"
+        otp_store[email] = {
+            "otp": otp,
+            "expires_at": otp_expiry_time(),
+        }
+        verified_users.pop(email, None)
+
+        if current_app.config["OTP_DEBUG"]:
+            print_debug_otp(email, otp)
+            return jsonify({
+                "message": "OTP sent successfully",
+                "debug": True,
+                "expires_in_minutes": OTP_EXPIRY_MINUTES,
+            })
+
+        if not mail_credentials_configured():
+            return jsonify({
+                "error": "Email delivery failed. MAIL_USERNAME or MAIL_PASSWORD is not configured."
+            }), 500
+
+        if not send_email(email, otp):
+            return jsonify({
+                "error": "Email delivery failed. Check SMTP settings."
+            }), 500
+
+        return jsonify({
+            "message": "OTP sent successfully",
+            "debug": False,
+            "expires_in_minutes": OTP_EXPIRY_MINUTES,
+        })
+
+    @app.post("/api/auth/verify-otp")
+    def verify_otp():
+        cleanup_otp_state()
+
+        payload = request.get_json(silent=True) or {}
+        email = (payload.get("email") or "").strip().lower()
+        otp = (payload.get("otp") or "").strip()
+
+        if not email or not otp:
+            return jsonify({"error": "Email and OTP are required"}), 400
+
+        stored_otp = otp_store.get(email)
+        if not stored_otp:
+            return jsonify({"error": "OTP not found or expired"}), 400
+
+        if stored_otp["otp"] != otp:
+            return jsonify({"error": "Invalid OTP"}), 400
+
+        otp_store.pop(email, None)
+        verified_users[email] = otp_expiry_time()
+
+        return jsonify({
+            "message": "OTP verified successfully",
+            "reset_window_minutes": OTP_EXPIRY_MINUTES,
+        })
+
+    @app.post("/api/auth/reset-password")
+    def reset_password():
+        cleanup_otp_state()
+
+        payload = request.get_json(silent=True) or {}
+        email = (payload.get("email") or "").strip().lower()
+        password = payload.get("password") or ""
+
+        if not email or not password:
+            return jsonify({"error": "Email and password are required"}), 400
+
+        if len(password) < 8:
+            return jsonify({"error": "Password must be at least 8 characters long"}), 400
+
+        if email not in verified_users:
+            return jsonify({"error": "OTP not verified or expired"}), 403
+
+        user = get_user_by_email(email)
+        if not user:
+            verified_users.pop(email, None)
+            return jsonify({"error": "User not found"}), 404
+
+        db = get_db()
+        db.execute(
+            "UPDATE users SET password_hash = ?, updated_at = ? WHERE email = ?",
+            (generate_password_hash(password), utc_now(), email),
+        )
+        db.commit()
+
+        verified_users.pop(email, None)
+        return jsonify({"message": "Password reset successful"})
+
     @app.get("/api/users")
     def get_users():
         db = get_db()
@@ -206,6 +316,63 @@ def create_app() -> Flask:
             db.close()
 
     return app
+
+
+def cleanup_otp_state() -> None:
+    now = datetime.now(timezone.utc)
+
+    expired_otp_emails = [
+        email
+        for email, payload in otp_store.items()
+        if datetime.fromisoformat(payload["expires_at"]) <= now
+    ]
+    for email in expired_otp_emails:
+        otp_store.pop(email, None)
+
+    expired_verified_emails = [
+        email
+        for email, expires_at in verified_users.items()
+        if datetime.fromisoformat(expires_at) <= now
+    ]
+    for email in expired_verified_emails:
+        verified_users.pop(email, None)
+
+
+def otp_expiry_time() -> str:
+    return (datetime.now(timezone.utc) + timedelta(minutes=OTP_EXPIRY_MINUTES)).isoformat()
+
+
+def mail_credentials_configured() -> bool:
+    sender_email = os.getenv("MAIL_USERNAME", "").strip()
+    sender_password = os.getenv("MAIL_PASSWORD", "").strip()
+    return bool(sender_email and sender_password)
+
+
+def print_debug_otp(email: str, otp: str) -> None:
+    print(f"OTP for {email}: {otp}")
+
+
+def send_email(to_email: str, otp: str) -> bool:
+    sender_email = os.getenv("MAIL_USERNAME", "").strip()
+    sender_password = os.getenv("MAIL_PASSWORD", "").strip()
+    smtp_host = os.getenv("MAIL_HOST", "smtp.gmail.com").strip()
+    smtp_port = int(os.getenv("MAIL_PORT", "587"))
+
+    msg = MIMEText(f"Your OTP for password reset is: {otp}")
+    msg["Subject"] = "Password Reset OTP"
+    msg["From"] = sender_email
+    msg["To"] = to_email
+
+    try:
+        server = smtplib.SMTP(smtp_host, smtp_port)
+        server.starttls()
+        server.login(sender_email, sender_password)
+        server.send_message(msg)
+        server.quit()
+        return True
+    except Exception as exc:
+        print("Email error:", exc)
+        return False
 
 
 def get_db() -> sqlite3.Connection:
