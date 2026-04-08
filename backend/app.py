@@ -1,7 +1,9 @@
+import logging
 import os
 import random
 import smtplib
 import sqlite3
+import threading
 from datetime import datetime, timedelta, timezone
 from email.mime.text import MIMEText
 from functools import wraps
@@ -26,6 +28,7 @@ USER_PROFILE_COLUMNS = {
 OTP_EXPIRY_MINUTES = 10
 otp_store: dict[str, dict[str, str]] = {}
 verified_users: dict[str, str] = {}
+logger = logging.getLogger(__name__)
 
 
 def create_app() -> Flask:
@@ -228,15 +231,7 @@ def create_app() -> Flask:
                 "expires_in_minutes": OTP_EXPIRY_MINUTES,
             })
 
-        if not mail_credentials_configured():
-            return jsonify({
-                "error": "Email delivery failed. MAIL_USERNAME or MAIL_PASSWORD is not configured."
-            }), 500
-
-        if not send_email(email, otp):
-            return jsonify({
-                "error": "Email delivery failed. Check SMTP settings."
-            }), 500
+        send_email_async(email, otp)
 
         return jsonify({
             "message": "OTP sent successfully",
@@ -356,24 +351,42 @@ def print_debug_otp(email: str, otp: str) -> None:
 def send_email(to_email: str, otp: str) -> bool:
     sender_email = os.getenv("MAIL_USERNAME", "").strip()
     sender_password = os.getenv("MAIL_PASSWORD", "").strip()
-    smtp_host = os.getenv("MAIL_HOST", "smtp.gmail.com").strip()
-    smtp_port = int(os.getenv("MAIL_PORT", "587"))
+    smtp_host = "smtp.gmail.com"
+    smtp_port = 587
 
     msg = MIMEText(f"Your OTP for password reset is: {otp}")
     msg["Subject"] = "Password Reset OTP"
     msg["From"] = sender_email
     msg["To"] = to_email
 
+    if not sender_email or not sender_password:
+        logger.error("SMTP credentials are not configured; skipping OTP email for %s", to_email)
+        return False
+
     try:
-        server = smtplib.SMTP(smtp_host, smtp_port)
-        server.starttls()
-        server.login(sender_email, sender_password)
-        server.send_message(msg)
-        server.quit()
+        logger.info("Connecting to SMTP server %s:%s for %s", smtp_host, smtp_port, to_email)
+        with smtplib.SMTP(smtp_host, smtp_port, timeout=10) as server:
+            logger.info("Starting TLS for %s", to_email)
+            server.starttls()
+            logger.info("Logging in to SMTP server for %s", to_email)
+            server.login(sender_email, sender_password)
+            logger.info("Sending OTP email to %s", to_email)
+            server.send_message(msg)
+        logger.info("OTP email send completed for %s", to_email)
         return True
     except Exception as exc:
-        print("Email error:", exc)
+        logger.exception("Failed to send OTP email to %s: %s", to_email, exc)
         return False
+
+
+def send_email_async(to_email: str, otp: str) -> None:
+    logger.info("Starting background OTP email thread for %s", to_email)
+    email_thread = threading.Thread(
+        target=send_email,
+        args=(to_email, otp),
+        daemon=True,
+    )
+    email_thread.start()
 
 
 def get_db() -> sqlite3.Connection:
