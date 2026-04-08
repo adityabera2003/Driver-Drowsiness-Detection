@@ -1,6 +1,5 @@
 import AsyncStorage from "@react-native-async-storage/async-storage";
-import Constants from "expo-constants";
-
+import { apiRequest, createJsonHeaders } from "./api";
 const STORAGE_KEYS = {
   loggedIn: "userLoggedIn",
   identifier: "userIdentifier",
@@ -50,18 +49,45 @@ type AuthApiResponse = {
   user: UserProfile;
 };
 
+type ForgotPasswordResponse = {
+  message: string;
+  debug: boolean;
+  otp?: string;
+  expires_in_minutes: number;
+};
+
+type VerifyOtpResponse = {
+  message: string;
+  reset_window_minutes: number;
+};
+
+type ResetPasswordResponse = {
+  message: string;
+};
+
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const PHONE_REGEX = /^[0-9]{10}$/;
 const DOB_REGEX =
   /^(0[1-9]|[12][0-9]|3[01])\/(0[1-9]|1[0-2])\/(19|20)\d\d$/;
-const DEFAULT_API_BASE_URL = "https://safedrive-backend-hy2b.onrender.com/api";
-
 export function validateLoginInput({
   email,
   password,
 }: LoginInput): string | null {
-  if (!email || !password) {
+  const emailError = validateEmailInput(email);
+  if (emailError) {
+    return !password ? "Fill all fields" : emailError;
+  }
+
+  if (!password) {
     return "Fill all fields";
+  }
+
+  return null;
+}
+
+export function validateEmailInput(email: string): string | null {
+  if (!email) {
+    return "Email is required";
   }
 
   if (!EMAIL_REGEX.test(email)) {
@@ -138,46 +164,6 @@ export function validateProfileInput(input: UpdateProfileInput): string | null {
   return null;
 }
 
-function getApiBaseUrl() {
-  const configuredUrl = process.env.EXPO_PUBLIC_API_BASE_URL?.trim();
-  if (configuredUrl) {
-    return configuredUrl.replace(/\/$/, "");
-  }
-
-  const hostUri =
-    Constants.expoConfig?.hostUri ??
-    (Constants as typeof Constants & {
-      manifest2?: {
-        extra?: {
-          expoClient?: {
-            hostUri?: string;
-          };
-        };
-      };
-    }).manifest2?.extra?.expoClient?.hostUri;
-
-  if (hostUri) {
-    const host = hostUri.split(":")[0];
-    return `http://${host}:5000/api`;
-  }
-
-  return DEFAULT_API_BASE_URL;
-}
-
-async function parseApiResponse<T>(response: Response): Promise<T> {
-  const data = await response.json().catch(() => null);
-
-  if (!response.ok) {
-    const message =
-      data && typeof data === "object" && "error" in data
-        ? String(data.error)
-        : "Request failed";
-    throw new Error(message);
-  }
-
-  return data as T;
-}
-
 async function persistSession(payload: AuthApiResponse) {
   await AsyncStorage.multiSet([
     [STORAGE_KEYS.loggedIn, "true"],
@@ -195,27 +181,53 @@ async function getStoredToken() {
 }
 
 export async function signIn({ email, password }: LoginInput) {
-  const response = await fetch(`${getApiBaseUrl()}/auth/login`, {
+  const payload = await apiRequest<AuthApiResponse>("/auth/login", {
     method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-    },
+    headers: createJsonHeaders(),
     body: JSON.stringify({
       email,
       password,
     }),
   });
-
-  const payload = await parseApiResponse<AuthApiResponse>(response);
   await persistSession(payload);
 }
 
-export async function signUp(input: RegisterInput) {
-  const response = await fetch(`${getApiBaseUrl()}/auth/register`, {
+export async function requestPasswordReset(email: string) {
+  return apiRequest<ForgotPasswordResponse>("/auth/forgot-password", {
     method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-    },
+    headers: createJsonHeaders(),
+    body: JSON.stringify({
+      email: email.trim().toLowerCase(),
+    }),
+  });
+}
+
+export async function verifyPasswordResetOtp(email: string, otp: string) {
+  return apiRequest<VerifyOtpResponse>("/auth/verify-otp", {
+    method: "POST",
+    headers: createJsonHeaders(),
+    body: JSON.stringify({
+      email: email.trim().toLowerCase(),
+      otp: otp.trim(),
+    }),
+  });
+}
+
+export async function resetPassword(email: string, password: string) {
+  return apiRequest<ResetPasswordResponse>("/auth/reset-password", {
+    method: "POST",
+    headers: createJsonHeaders(),
+    body: JSON.stringify({
+      email: email.trim().toLowerCase(),
+      password,
+    }),
+  });
+}
+
+export async function signUp(input: RegisterInput) {
+  const payload = await apiRequest<AuthApiResponse>("/auth/register", {
+    method: "POST",
+    headers: createJsonHeaders(),
     body: JSON.stringify({
       name: input.name,
       dob: input.dob,
@@ -225,8 +237,6 @@ export async function signUp(input: RegisterInput) {
       password: input.password,
     }),
   });
-
-  const payload = await parseApiResponse<AuthApiResponse>(response);
   await persistSession(payload);
 }
 
@@ -236,13 +246,9 @@ export async function fetchCurrentUser() {
     throw new Error("Authentication token not found");
   }
 
-  const response = await fetch(`${getApiBaseUrl()}/auth/me`, {
-    headers: {
-      Authorization: `Bearer ${token}`,
-    },
+  const payload = await apiRequest<{ user: UserProfile }>("/auth/me", {
+    headers: createJsonHeaders(token),
   });
-
-  const payload = await parseApiResponse<{ user: UserProfile }>(response);
 
   await AsyncStorage.multiSet([
     [STORAGE_KEYS.identifier, payload.user.email],
@@ -261,12 +267,9 @@ export async function updateCurrentUser(input: UpdateProfileInput) {
     throw new Error("Authentication token not found");
   }
 
-  const response = await fetch(`${getApiBaseUrl()}/auth/me`, {
+  const payload = await apiRequest<{ message: string; user: UserProfile }>("/auth/me", {
     method: "PUT",
-    headers: {
-      "Content-Type": "application/json",
-      Authorization: `Bearer ${token}`,
-    },
+    headers: createJsonHeaders(token),
     body: JSON.stringify({
       name: input.name,
       dob: input.dob,
@@ -274,8 +277,6 @@ export async function updateCurrentUser(input: UpdateProfileInput) {
       emergency: input.emergency,
     }),
   });
-
-  const payload = await parseApiResponse<{ message: string; user: UserProfile }>(response);
 
   await AsyncStorage.multiSet([
     [STORAGE_KEYS.name, payload.user.name],
@@ -293,14 +294,10 @@ export async function deleteCurrentUser() {
     throw new Error("Authentication token not found");
   }
 
-  const response = await fetch(`${getApiBaseUrl()}/auth/me`, {
+  await apiRequest<{ message: string }>("/auth/me", {
     method: "DELETE",
-    headers: {
-      Authorization: `Bearer ${token}`,
-    },
+    headers: createJsonHeaders(token),
   });
-
-  await parseApiResponse<{ message: string }>(response);
   await signOut();
 }
 

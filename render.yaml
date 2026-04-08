@@ -11,3 +11,5 @@ services:
         generateValue: true
       - key: JWT_EXPIRY_HOURS
         value: "24"
+      - key: OTP_DEBUG
+        value: "true"

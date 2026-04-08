@@ -224,6 +224,7 @@ def create_app() -> Flask:
             return jsonify({
                 "message": "OTP sent successfully",
                 "debug": True,
+                "otp": otp,
                 "expires_in_minutes": OTP_EXPIRY_MINUTES,
             })
 

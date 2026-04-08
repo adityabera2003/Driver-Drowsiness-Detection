@@ -55,7 +55,7 @@ export default function RegisterScreen() {
   useEffect(() => {
     const checkLogin = async () => {
       if (await isAuthenticated()) {
-        router.replace("/home");
+        router.replace("/(tabs)/home");
       }
     };
 
@@ -106,7 +106,7 @@ export default function RegisterScreen() {
         password,
         agree,
       });
-      router.replace("/home");
+      router.replace("/(tabs)/home");
     } catch (requestError) {
       Alert.alert(
         "Registration failed",
