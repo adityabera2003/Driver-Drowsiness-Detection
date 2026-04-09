@@ -6,6 +6,7 @@ import { TabBarIcon } from "../../navigation/TabBarIcon";
 export default function TabLayout() {
   return (
     <Tabs
+      backBehavior="none"
       screenOptions={{
         headerShown: false,
         tabBarActiveTintColor: "#38bdf8",
@@ -23,6 +24,12 @@ export default function TabLayout() {
         },
       }}
     >
+      <Tabs.Screen
+        name="index"
+        options={{
+          href: null,
+        }}
+      />
       <Tabs.Screen
         name="home"
         options={{
