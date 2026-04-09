@@ -3,7 +3,6 @@ import os
 import random
 import smtplib
 import sqlite3
-import threading
 from datetime import datetime, timedelta, timezone
 from email.mime.text import MIMEText
 from functools import wraps
@@ -231,7 +230,17 @@ def create_app() -> Flask:
                 "expires_in_minutes": OTP_EXPIRY_MINUTES,
             })
 
-        send_email_async(email, otp)
+        if not mail_credentials_configured():
+            logger.error("OTP email requested for %s but SMTP credentials are missing", email)
+            return jsonify({
+                "error": "Email service is not configured on the server",
+            }), 503
+
+        if not send_email(email, otp):
+            otp_store.pop(email, None)
+            return jsonify({
+                "error": "Failed to send OTP email. Please try again later.",
+            }), 502
 
         return jsonify({
             "message": "OTP sent successfully",
@@ -377,16 +386,6 @@ def send_email(to_email: str, otp: str) -> bool:
     except Exception as exc:
         logger.exception("Failed to send OTP email to %s: %s", to_email, exc)
         return False
-
-
-def send_email_async(to_email: str, otp: str) -> None:
-    logger.info("Starting background OTP email thread for %s", to_email)
-    email_thread = threading.Thread(
-        target=send_email,
-        args=(to_email, otp),
-        daemon=True,
-    )
-    email_thread.start()
 
 
 def get_db() -> sqlite3.Connection:
