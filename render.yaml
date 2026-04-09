@@ -13,11 +13,7 @@ services:
         value: "24"
       - key: OTP_DEBUG
         value: "false"
-      - key: MAIL_USERNAME
+      - key: RESEND_API_KEY
         sync: false
-      - key: MAIL_PASSWORD
+      - key: RESEND_FROM_EMAIL
         sync: false
-      - key: MAIL_SMTP_HOST
-        value: "smtp.gmail.com"
-      - key: MAIL_SMTP_PORT
-        value: "587"
