@@ -12,4 +12,8 @@ services:
       - key: JWT_EXPIRY_HOURS
         value: "24"
       - key: OTP_DEBUG
-        value: "true"
+        value: "false"
+      - key: MAIL_USERNAME
+        sync: false
+      - key: MAIL_PASSWORD
+        sync: false
