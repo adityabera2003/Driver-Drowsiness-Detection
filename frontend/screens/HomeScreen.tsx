@@ -8,7 +8,9 @@ import { InfoRow } from "../components/ui/InfoRow";
 import { ScreenHeader } from "../components/ui/ScreenHeader";
 import { useDriverProfile } from "../hooks/use-driver-profile";
 import {
+  getFocusScore,
   getMonitoringSessionState,
+  getRiskLevel,
   startMonitoringSession,
   subscribeToMonitoringSession,
 } from "../services/monitoringSession";
@@ -29,6 +31,24 @@ export function HomeScreen() {
     getMonitoringSessionState,
     getMonitoringSessionState,
   );
+  const summary = monitoringSession.lastTripSummary;
+  const focusScore = summary?.focusScore ?? getFocusScore(monitoringSession);
+  const riskLevel = summary?.riskLevel ?? getRiskLevel(monitoringSession);
+  const drowsinessScore = summary
+    ? Math.round(summary.weightedScore * 100)
+    : Math.round(monitoringSession.weightedScore * 100);
+  const alertCount = summary?.drowsyEvents ?? monitoringSession.drowsyEvents;
+  const riskTone =
+    riskLevel === "High"
+      ? ("danger" as const)
+      : riskLevel === "Medium"
+        ? ("warning" as const)
+        : ("accent" as const);
+  const summaryTimestamp = summary
+    ? new Date(summary.recordedAt).toLocaleString()
+    : monitoringSession.hydrated
+      ? "No trips recorded yet"
+      : "Restoring last trip...";
 
   const readiness = [
     {
@@ -43,7 +63,7 @@ export function HomeScreen() {
         ? ("accent" as const)
         : ("default" as const),
     },
-    { label: "Risk level", value: "Low", tone: "warning" as const },
+    { label: "Risk level", value: riskLevel, tone: riskTone },
   ];
 
   const handleStartMonitoring = () => {
@@ -88,18 +108,23 @@ export function HomeScreen() {
 
       <AppCard>
         <Text style={styles.cardTitle}>Driving Summary</Text>
+        <Text style={styles.summaryCaption}>Last trip update: {summaryTimestamp}</Text>
         <View style={styles.summaryGrid}>
           <View style={styles.summaryMetric}>
-            <Text style={styles.metricValue}>03</Text>
+            <Text style={[styles.metricValue, alertCount > 0 && styles.metricValueDanger]}>
+              {alertCount.toString().padStart(2, "0")}
+            </Text>
             <Text style={styles.metricLabel}>Alerts today</Text>
           </View>
           <View style={styles.summaryMetric}>
-            <Text style={styles.metricValue}>94%</Text>
+            <Text style={[styles.metricValue, riskTone === "danger" && styles.metricValueDanger]}>
+              {focusScore}%
+            </Text>
             <Text style={styles.metricLabel}>Focus score</Text>
           </View>
           <View style={styles.summaryMetric}>
-            <Text style={styles.metricValue}>128 km</Text>
-            <Text style={styles.metricLabel}>Distance covered</Text>
+            <Text style={styles.metricValue}>{drowsinessScore}%</Text>
+            <Text style={styles.metricLabel}>Drowsiness score</Text>
           </View>
         </View>
       </AppCard>
@@ -160,6 +185,11 @@ const styles = StyleSheet.create({
     flexWrap: "wrap",
     gap: 12,
   },
+  summaryCaption: {
+    color: "#94a3b8",
+    fontSize: 13,
+    marginBottom: 12,
+  },
   summaryMetric: {
     flexGrow: 1,
     flexBasis: "30%",
@@ -173,6 +203,9 @@ const styles = StyleSheet.create({
     color: "#67e8f9",
     fontSize: 22,
     fontWeight: "800",
+  },
+  metricValueDanger: {
+    color: "#f87171",
   },
   metricLabel: {
     color: "#94a3b8",
