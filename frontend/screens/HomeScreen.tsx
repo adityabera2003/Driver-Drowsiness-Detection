@@ -1,4 +1,4 @@
-import React, { useMemo } from "react";
+import React, { useSyncExternalStore } from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
 import { Href, useRouter } from "expo-router";
 
@@ -7,6 +7,11 @@ import { AppCard } from "../components/ui/AppCard";
 import { InfoRow } from "../components/ui/InfoRow";
 import { ScreenHeader } from "../components/ui/ScreenHeader";
 import { useDriverProfile } from "../hooks/use-driver-profile";
+import {
+  getMonitoringSessionState,
+  startMonitoringSession,
+  subscribeToMonitoringSession,
+} from "../services/monitoringSession";
 
 const sessions = [
   { label: "Drive time this week", value: "12h 40m" },
@@ -19,16 +24,32 @@ const monitorRoute = "/monitor" as Href;
 export function HomeScreen() {
   const router = useRouter();
   const { profile } = useDriverProfile();
-
-  const readiness = useMemo(
-    () => [
-      { label: "Camera", value: "Ready", tone: "accent" as const },
-      { label: "AI model", value: "Loaded", tone: "accent" as const },
-      { label: "Vehicle link", value: "Stable", tone: "default" as const },
-      { label: "Risk level", value: "Low", tone: "warning" as const },
-    ],
-    [],
+  const monitoringSession = useSyncExternalStore(
+    subscribeToMonitoringSession,
+    getMonitoringSessionState,
+    getMonitoringSessionState,
   );
+
+  const readiness = [
+    {
+      label: "Camera",
+      value: monitoringSession.cameraEnabled ? "Connected" : "Off",
+      tone: monitoringSession.cameraEnabled ? ("accent" as const) : ("default" as const),
+    },
+    {
+      label: "Steering",
+      value: monitoringSession.steeringConnected ? "Connected" : "Disconnected",
+      tone: monitoringSession.steeringConnected
+        ? ("accent" as const)
+        : ("default" as const),
+    },
+    { label: "Risk level", value: "Low", tone: "warning" as const },
+  ];
+
+  const handleStartMonitoring = () => {
+    startMonitoringSession();
+    router.push(monitorRoute);
+  };
 
   return (
     <AppScreen>
@@ -46,7 +67,7 @@ export function HomeScreen() {
           </Text>
         </View>
 
-        <Pressable style={styles.primaryButton} onPress={() => router.push(monitorRoute)}>
+        <Pressable style={styles.primaryButton} onPress={handleStartMonitoring}>
           <Text style={styles.primaryButtonText}>Start Monitoring</Text>
         </Pressable>
       </AppCard>
