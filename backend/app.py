@@ -1,13 +1,12 @@
 import logging
 import os
 import random
-import smtplib
 import sqlite3
 from datetime import datetime, timedelta, timezone
-from email.mime.text import MIMEText
 from functools import wraps
 
 import jwt
+import resend
 from dotenv import load_dotenv
 from flask import Flask, current_app, g, has_app_context, jsonify, request
 from flask_cors import CORS
@@ -230,8 +229,8 @@ def create_app() -> Flask:
                 "expires_in_minutes": OTP_EXPIRY_MINUTES,
             })
 
-        if not mail_credentials_configured():
-            logger.error("OTP email requested for %s but SMTP credentials are missing", email)
+        if not resend_configured():
+            logger.error("OTP email requested for %s but Resend credentials are missing", email)
             return jsonify({
                 "error": "Email service is not configured on the server",
             }), 503
@@ -347,10 +346,10 @@ def otp_expiry_time() -> str:
     return (datetime.now(timezone.utc) + timedelta(minutes=OTP_EXPIRY_MINUTES)).isoformat()
 
 
-def mail_credentials_configured() -> bool:
-    sender_email = os.getenv("MAIL_USERNAME", "").strip()
-    sender_password = os.getenv("MAIL_PASSWORD", "").strip()
-    return bool(sender_email and sender_password)
+def resend_configured() -> bool:
+    api_key = os.getenv("RESEND_API_KEY", "").strip()
+    from_email = os.getenv("RESEND_FROM_EMAIL", "").strip()
+    return bool(api_key and from_email)
 
 
 def print_debug_otp(email: str, otp: str) -> None:
@@ -358,33 +357,27 @@ def print_debug_otp(email: str, otp: str) -> None:
 
 
 def send_email(to_email: str, otp: str) -> bool:
-    sender_email = os.getenv("MAIL_USERNAME", "").strip()
-    sender_password = os.getenv("MAIL_PASSWORD", "").strip()
-    smtp_host = os.getenv("MAIL_SMTP_HOST", "smtp.gmail.com").strip()
-    smtp_port = int(os.getenv("MAIL_SMTP_PORT", "587"))
+    api_key = os.getenv("RESEND_API_KEY", "").strip()
+    from_email = os.getenv("RESEND_FROM_EMAIL", "").strip()
 
-    if not sender_email or not sender_password:
-        logger.error("SMTP credentials are not configured; skipping OTP email for %s", to_email)
+    if not api_key or not from_email:
+        logger.error("Resend credentials are not configured; skipping OTP email for %s", to_email)
         return False
 
     try:
-        message = MIMEText(f"Your OTP for password reset is: {otp}", "plain")
-        message["To"] = to_email
-        message["From"] = sender_email
-        message["Subject"] = "Password Reset OTP"
-
-        logger.info("Connecting to SMTP server %s:%s for %s", smtp_host, smtp_port, to_email)
-        with smtplib.SMTP(smtp_host, smtp_port, timeout=10) as server:
-            logger.info("Starting TLS for %s", to_email)
-            server.starttls()
-            logger.info("Logging in to SMTP server for %s", to_email)
-            server.login(sender_email, sender_password)
-            logger.info("Sending OTP email via SMTP to %s", to_email)
-            server.send_message(message)
-        logger.info("OTP email send completed via SMTP for %s", to_email)
+        resend.api_key = api_key
+        logger.info("Sending OTP email via Resend to %s", to_email)
+        resend.Emails.send({
+            "from": from_email,
+            "to": [to_email],
+            "subject": "Password Reset OTP",
+            "text": f"Your OTP for password reset is: {otp}",
+            "html": f"<p>Your OTP for password reset is: <strong>{otp}</strong></p>",
+        })
+        logger.info("OTP email send completed via Resend for %s", to_email)
         return True
     except Exception as exc:
-        logger.exception("Failed to send OTP email via SMTP to %s: %s", to_email, exc)
+        logger.exception("Failed to send OTP email via Resend to %s: %s", to_email, exc)
         return False
 
 
