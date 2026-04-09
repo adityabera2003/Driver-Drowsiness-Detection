@@ -11,13 +11,18 @@
     "ios": {
       "supportsTablet": true,
       "infoPlist": {
-        "NSCameraUsageDescription": "Allow SafeDrive to access the camera for driver monitoring."
+        "NSCameraUsageDescription": "Allow SafeDrive to access the camera for driver monitoring.",
+        "NSBluetoothAlwaysUsageDescription": "Allow SafeDrive to connect to the SafeDrive steering sensor over Bluetooth.",
+        "NSBluetoothPeripheralUsageDescription": "Allow SafeDrive to receive steering grip-force data from the SafeDrive ESP32 device."
       }
     },
     "android": {
       "permissions": [
         "android.permission.CAMERA",
-        "android.permission.VIBRATE"
+        "android.permission.VIBRATE",
+        "android.permission.ACCESS_FINE_LOCATION",
+        "android.permission.BLUETOOTH_SCAN",
+        "android.permission.BLUETOOTH_CONNECT"
       ],
       "adaptiveIcon": {
         "backgroundColor": "#E6F4FE",
@@ -35,6 +40,7 @@
     },
     "plugins": [
       "expo-router",
+      "expo-dev-client",
       [
         "react-native-vision-camera",
         {
