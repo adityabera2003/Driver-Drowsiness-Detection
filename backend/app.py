@@ -360,31 +360,31 @@ def print_debug_otp(email: str, otp: str) -> None:
 def send_email(to_email: str, otp: str) -> bool:
     sender_email = os.getenv("MAIL_USERNAME", "").strip()
     sender_password = os.getenv("MAIL_PASSWORD", "").strip()
-    smtp_host = "smtp.gmail.com"
-    smtp_port = 587
-
-    msg = MIMEText(f"Your OTP for password reset is: {otp}")
-    msg["Subject"] = "Password Reset OTP"
-    msg["From"] = sender_email
-    msg["To"] = to_email
+    smtp_host = os.getenv("MAIL_SMTP_HOST", "smtp.gmail.com").strip()
+    smtp_port = int(os.getenv("MAIL_SMTP_PORT", "587"))
 
     if not sender_email or not sender_password:
         logger.error("SMTP credentials are not configured; skipping OTP email for %s", to_email)
         return False
 
     try:
+        message = MIMEText(f"Your OTP for password reset is: {otp}", "plain")
+        message["To"] = to_email
+        message["From"] = sender_email
+        message["Subject"] = "Password Reset OTP"
+
         logger.info("Connecting to SMTP server %s:%s for %s", smtp_host, smtp_port, to_email)
         with smtplib.SMTP(smtp_host, smtp_port, timeout=10) as server:
             logger.info("Starting TLS for %s", to_email)
             server.starttls()
             logger.info("Logging in to SMTP server for %s", to_email)
             server.login(sender_email, sender_password)
-            logger.info("Sending OTP email to %s", to_email)
-            server.send_message(msg)
-        logger.info("OTP email send completed for %s", to_email)
+            logger.info("Sending OTP email via SMTP to %s", to_email)
+            server.send_message(message)
+        logger.info("OTP email send completed via SMTP for %s", to_email)
         return True
     except Exception as exc:
-        logger.exception("Failed to send OTP email to %s: %s", to_email, exc)
+        logger.exception("Failed to send OTP email via SMTP to %s: %s", to_email, exc)
         return False
 
 
