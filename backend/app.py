@@ -306,6 +306,7 @@ def create_app() -> Flask:
         return jsonify({"message": "Password reset successful"})
 
     @app.get("/api/users")
+    @token_required
     def get_users():
         db = get_db()
         users = db.execute(

@@ -21,9 +21,15 @@ type UseBleResult = {
 };
 
 const DEFAULT_DATA: BleTelemetry = {
+  averageGrip: 0,
+  dropPercent: 0,
+  fatigueScore: 0,
   fsrValue: 0,
+  handOn: false,
+  isDrowsy: false,
   deltaValue: 0,
   state: "UNKNOWN",
+  variationPercent: 0,
   raw: "",
 };
 
