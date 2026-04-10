@@ -1,72 +1,158 @@
-import React from "react";
-import { StyleSheet, Text, View } from "react-native";
+import React, { useSyncExternalStore } from "react";
+import { Pressable, StyleSheet, Text, View } from "react-native";
+import { Href, useRouter } from "expo-router";
 
 import { AppScreen } from "../components/AppScreen";
 import { AppCard } from "../components/ui/AppCard";
 import { InfoRow } from "../components/ui/InfoRow";
 import { ScreenHeader } from "../components/ui/ScreenHeader";
+import {
+  endMonitoringSession,
+  getMonitoringSessionState,
+  startMonitoringSession,
+  subscribeToMonitoringSession,
+  TripSummary,
+} from "../services/monitoringSession";
 
-const alerts = [
-  { title: "Microsleep warning", meta: "Today, 08:42 PM", tone: "danger" as const },
-  { title: "Yawning spike", meta: "Today, 07:58 PM", tone: "warning" as const },
-  { title: "Fatigue cleared", meta: "Yesterday, 11:16 PM", tone: "accent" as const },
-];
+const monitorRoute = "/monitor" as Href;
 
-const sessions = [
-  { label: "Session 24 Mar", value: "2h 05m" },
-  { label: "Session 23 Mar", value: "1h 42m" },
-  { label: "Session 22 Mar", value: "3h 12m" },
-];
+const formatDuration = (durationSeconds: number) => {
+  const hours = Math.floor(durationSeconds / 3600);
+  const minutes = Math.floor((durationSeconds % 3600) / 60);
+  const seconds = durationSeconds % 60;
+
+  if (hours > 0) {
+    return `${hours}h ${minutes}m`;
+  }
+
+  if (minutes > 0) {
+    return `${minutes}m ${seconds}s`;
+  }
+
+  return `${seconds}s`;
+};
+
+const formatTripDate = (date: string) =>
+  new Date(date).toLocaleString(undefined, {
+    day: "numeric",
+    month: "short",
+    year: "numeric",
+    hour: "numeric",
+    minute: "2-digit",
+  });
+
+const getLargestAlertCount = (trips: TripSummary[]) =>
+  Math.max(1, ...trips.map((trip) => trip.alerts));
 
 export function HistoryScreen() {
+  const router = useRouter();
+  const monitoringSession = useSyncExternalStore(
+    subscribeToMonitoringSession,
+    getMonitoringSessionState,
+    getMonitoringSessionState,
+  );
+  const trips = monitoringSession.tripHistory;
+  const isTripActive = Boolean(monitoringSession.tripStartedAt);
+  const largestAlertCount = getLargestAlertCount(trips);
+
+  const handleStartMonitoring = () => {
+    startMonitoringSession();
+    router.push(monitorRoute);
+  };
+
   return (
     <AppScreen>
       <ScreenHeader
         eyebrow="History"
-        title="Alerts and sessions"
-        subtitle="Review fatigue events, recent trips, and the cadence of safety interventions."
+        title="Trip history"
+        subtitle="Review saved monitoring trips, average drowsiness, alert count, and drive duration."
       />
 
       <AppCard>
-        <Text style={styles.cardTitle}>Recent Alerts</Text>
-        <View style={styles.stack}>
-          {alerts.map((alert) => (
-            <View key={alert.title + alert.meta} style={styles.timelineItem}>
-              <View style={styles.timelineDot} />
-              <View style={styles.timelineContent}>
-                <Text style={styles.alertTitle}>{alert.title}</Text>
-                <Text style={styles.alertMeta}>{alert.meta}</Text>
+        <Text style={styles.cardTitle}>Trip Controls</Text>
+        <Text style={styles.statusText}>
+          {isTripActive ? "Monitoring is active." : "No active trip."}
+        </Text>
+        <View style={styles.buttonRow}>
+          <Pressable
+            accessibilityRole="button"
+            onPress={handleStartMonitoring}
+            style={({ pressed }) => [
+              styles.actionButton,
+              styles.startButton,
+              pressed ? styles.buttonPressed : null,
+            ]}
+          >
+            <Text style={styles.startButtonText}>Start Monitoring</Text>
+          </Pressable>
+
+          <Pressable
+            accessibilityRole="button"
+            disabled={!isTripActive}
+            onPress={endMonitoringSession}
+            style={({ pressed }) => [
+              styles.actionButton,
+              styles.endButton,
+              !isTripActive ? styles.buttonDisabled : null,
+              pressed && isTripActive ? styles.buttonPressed : null,
+            ]}
+          >
+            <Text style={styles.endButtonText}>End Trip</Text>
+          </Pressable>
+        </View>
+      </AppCard>
+
+      <AppCard>
+        <Text style={styles.cardTitle}>Saved Trips</Text>
+        {!monitoringSession.hydrated ? (
+          <Text style={styles.emptyText}>Loading trips...</Text>
+        ) : trips.length === 0 ? (
+          <Text style={styles.emptyText}>No trips yet</Text>
+        ) : (
+          <View style={styles.stack}>
+            {trips.map((trip) => (
+              <View key={trip.date} style={styles.tripItem}>
+                <View style={styles.tripHeader}>
+                  <Text style={styles.tripDate}>{formatTripDate(trip.date)}</Text>
+                  <Text style={[styles.riskBadge, styles[`risk_${trip.riskLevel}`]]}>
+                    {trip.riskLevel}
+                  </Text>
+                </View>
+                <View style={styles.tripStats}>
+                  <InfoRow label="Average drowsiness" value={`${trip.avgScore}%`} valueTone="accent" />
+                  <InfoRow
+                    label="Alerts"
+                    value={trip.alerts.toString()}
+                    valueTone={trip.alerts > 0 ? "danger" : "default"}
+                  />
+                  <InfoRow label="Duration" value={formatDuration(trip.duration)} />
+                </View>
               </View>
-              <Text style={[styles.alertBadge, styles[`tone_${alert.tone}`]]}>
-                {alert.tone === "danger" ? "Critical" : alert.tone === "warning" ? "Attention" : "Resolved"}
-              </Text>
-            </View>
-          ))}
-        </View>
+            ))}
+          </View>
+        )}
       </AppCard>
 
-      <AppCard>
-        <Text style={styles.cardTitle}>Driving Sessions</Text>
-        <View style={styles.stack}>
-          {sessions.map((session) => (
-            <InfoRow key={session.label} label={session.label} value={session.value} valueTone="accent" />
-          ))}
-        </View>
-      </AppCard>
-
-      <AppCard>
-        <Text style={styles.cardTitle}>Trend Summary</Text>
-        <View style={styles.trendRow}>
-          <View style={styles.trendStat}>
-            <Text style={styles.trendValue}>7</Text>
-            <Text style={styles.trendLabel}>Alerts this week</Text>
+      {trips.length > 0 ? (
+        <AppCard>
+          <Text style={styles.cardTitle}>Alerts Per Trip</Text>
+          <View style={styles.chart}>
+            {trips.slice(0, 6).map((trip) => (
+              <View key={`chart-${trip.date}`} style={styles.chartItem}>
+                <View style={styles.barTrack}>
+                  <View
+                    style={[
+                      styles.barFill,
+                      { height: `${Math.max(8, (trip.alerts / largestAlertCount) * 100)}%` },
+                    ]}
+                  />
+                </View>
+                <Text style={styles.barValue}>{trip.alerts}</Text>
+              </View>
+            ))}
           </View>
-          <View style={styles.trendStat}>
-            <Text style={styles.trendValue}>2</Text>
-            <Text style={styles.trendLabel}>Break prompts</Text>
-          </View>
-        </View>
-      </AppCard>
+        </AppCard>
+      ) : null}
     </AppScreen>
   );
 }
@@ -76,73 +162,127 @@ const styles = StyleSheet.create({
     color: "#f8fafc",
     fontSize: 18,
     fontWeight: "700",
-    marginBottom: 16,
+    marginBottom: 14,
+  },
+  statusText: {
+    color: "#cbd5e1",
+    fontSize: 14,
+    marginBottom: 14,
+  },
+  buttonRow: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    gap: 12,
+  },
+  actionButton: {
+    minHeight: 48,
+    minWidth: 144,
+    borderRadius: 8,
+    alignItems: "center",
+    justifyContent: "center",
+    paddingHorizontal: 16,
+  },
+  startButton: {
+    backgroundColor: "#38bdf8",
+  },
+  endButton: {
+    backgroundColor: "#e11d48",
+  },
+  buttonDisabled: {
+    opacity: 0.45,
+  },
+  buttonPressed: {
+    transform: [{ scale: 0.98 }],
+  },
+  startButtonText: {
+    color: "#082f49",
+    fontSize: 15,
+    fontWeight: "800",
+  },
+  endButtonText: {
+    color: "#fff1f2",
+    fontSize: 15,
+    fontWeight: "800",
   },
   stack: {
     gap: 14,
   },
-  timelineItem: {
+  emptyText: {
+    color: "#94a3b8",
+    fontSize: 14,
+    lineHeight: 20,
+  },
+  tripItem: {
+    borderRadius: 8,
+    borderWidth: 1,
+    borderColor: "rgba(148, 163, 184, 0.16)",
+    padding: 14,
+    backgroundColor: "rgba(30, 41, 59, 0.56)",
+  },
+  tripHeader: {
     flexDirection: "row",
     alignItems: "center",
+    justifyContent: "space-between",
     gap: 12,
+    marginBottom: 12,
   },
-  timelineDot: {
-    width: 10,
-    height: 10,
-    borderRadius: 5,
-    backgroundColor: "#38bdf8",
-  },
-  timelineContent: {
+  tripDate: {
     flex: 1,
-    gap: 3,
-  },
-  alertTitle: {
-    color: "#e2e8f0",
+    color: "#f8fafc",
     fontSize: 15,
-    fontWeight: "600",
+    fontWeight: "700",
   },
-  alertMeta: {
-    color: "#94a3b8",
-    fontSize: 13,
+  tripStats: {
+    gap: 10,
   },
-  alertBadge: {
+  riskBadge: {
     overflow: "hidden",
-    borderRadius: 999,
+    borderRadius: 8,
     paddingHorizontal: 10,
     paddingVertical: 6,
     fontSize: 12,
-    fontWeight: "700",
+    fontWeight: "800",
   },
-  tone_danger: {
-    color: "#fecdd3",
-    backgroundColor: "rgba(190, 24, 93, 0.24)",
-  },
-  tone_warning: {
-    color: "#fde68a",
-    backgroundColor: "rgba(217, 119, 6, 0.24)",
-  },
-  tone_accent: {
+  risk_Low: {
     color: "#a5f3fc",
     backgroundColor: "rgba(8, 145, 178, 0.24)",
   },
-  trendRow: {
+  risk_Medium: {
+    color: "#fde68a",
+    backgroundColor: "rgba(217, 119, 6, 0.24)",
+  },
+  risk_High: {
+    color: "#fecdd3",
+    backgroundColor: "rgba(190, 24, 93, 0.24)",
+  },
+  chart: {
+    height: 132,
     flexDirection: "row",
+    alignItems: "flex-end",
     gap: 12,
   },
-  trendStat: {
+  chartItem: {
     flex: 1,
-    borderRadius: 18,
-    padding: 18,
-    backgroundColor: "rgba(30, 41, 59, 0.7)",
+    alignItems: "center",
     gap: 8,
   },
-  trendValue: {
-    color: "#67e8f9",
-    fontSize: 24,
-    fontWeight: "800",
+  barTrack: {
+    width: "100%",
+    maxWidth: 38,
+    height: 96,
+    borderRadius: 8,
+    justifyContent: "flex-end",
+    overflow: "hidden",
+    backgroundColor: "rgba(51, 65, 85, 0.86)",
   },
-  trendLabel: {
-    color: "#94a3b8",
-    fontSize: 13,
+  barFill: {
+    width: "100%",
+    borderRadius: 8,
+    backgroundColor: "#38bdf8",
+  },
+  barValue: {
+    color: "#cbd5e1",
+    fontSize: 12,
+    fontWeight: "700",
   },
 });

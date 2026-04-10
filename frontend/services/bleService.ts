@@ -14,9 +14,15 @@ const TARGET_DEVICE_NAME = "SafeDrive";
 export type BleDriverState = "ALERT" | "DROWSY" | "UNKNOWN";
 
 export type BleTelemetry = {
+  averageGrip: number;
+  dropPercent: number;
+  fatigueScore: number;
   fsrValue: number;
+  handOn: boolean;
+  isDrowsy: boolean;
   deltaValue: number;
   state: BleDriverState;
+  variationPercent: number;
   raw: string;
 };
 
@@ -39,6 +45,54 @@ function parseNumericValue(value: string | undefined) {
 
 export function parseBlePayload(payload: string): BleTelemetry {
   const parts = payload.split(",");
+
+  if (parts.length >= 7 && !payload.includes(":")) {
+    const [
+      rawGrip,
+      rawAverageGrip,
+      rawDropPercent,
+      rawVariationPercent,
+      rawFatigueScore,
+      rawIsDrowsy,
+      rawHandOn,
+    ] = parts;
+
+    const fsrValue = parseNumericValue(rawGrip);
+    const averageGrip = parseNumericValue(rawAverageGrip);
+    const dropPercent = parseNumericValue(rawDropPercent);
+    const variationPercent = parseNumericValue(rawVariationPercent);
+    const fatigueScore = parseNumericValue(rawFatigueScore);
+    const isDrowsyFlag = parseNumericValue(rawIsDrowsy);
+    const handOnFlag = parseNumericValue(rawHandOn);
+
+    if (
+      fsrValue === null ||
+      averageGrip === null ||
+      dropPercent === null ||
+      variationPercent === null ||
+      fatigueScore === null ||
+      isDrowsyFlag === null ||
+      handOnFlag === null
+    ) {
+      throw new Error(`Invalid BLE payload: ${payload}`);
+    }
+
+    const isDrowsy = isDrowsyFlag === 1;
+
+    return {
+      averageGrip,
+      dropPercent,
+      fatigueScore,
+      fsrValue,
+      handOn: handOnFlag === 1,
+      isDrowsy,
+      deltaValue: dropPercent,
+      state: isDrowsy ? "DROWSY" : "ALERT",
+      variationPercent,
+      raw: payload,
+    };
+  }
+
   const mapped = Object.fromEntries(
     parts.map((part) => {
       const [key, ...rest] = part.split(":");
@@ -55,12 +109,18 @@ export function parseBlePayload(payload: string): BleTelemetry {
   }
 
   return {
+    averageGrip: fsrValue,
+    dropPercent: deltaValue,
+    fatigueScore: normalizedState === "DROWSY" ? 100 : 0,
     fsrValue,
+    handOn: true,
+    isDrowsy: normalizedState === "DROWSY",
     deltaValue,
     state:
       normalizedState === "ALERT" || normalizedState === "DROWSY"
         ? normalizedState
         : "UNKNOWN",
+    variationPercent: 0,
     raw: payload,
   };
 }

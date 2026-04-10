@@ -35,9 +35,9 @@ export function HomeScreen() {
   const focusScore = summary?.focusScore ?? getFocusScore(monitoringSession);
   const riskLevel = summary?.riskLevel ?? getRiskLevel(monitoringSession);
   const drowsinessScore = summary
-    ? Math.round(summary.weightedScore * 100)
+    ? summary.avgScore
     : Math.round(monitoringSession.weightedScore * 100);
-  const alertCount = summary?.drowsyEvents ?? monitoringSession.drowsyEvents;
+  const alertCount = summary?.alerts ?? monitoringSession.drowsyEvents;
   const riskTone =
     riskLevel === "High"
       ? ("danger" as const)
@@ -45,7 +45,7 @@ export function HomeScreen() {
         ? ("warning" as const)
         : ("accent" as const);
   const summaryTimestamp = summary
-    ? new Date(summary.recordedAt).toLocaleString()
+    ? new Date(summary.date).toLocaleString()
     : monitoringSession.hydrated
       ? "No trips recorded yet"
       : "Restoring last trip...";

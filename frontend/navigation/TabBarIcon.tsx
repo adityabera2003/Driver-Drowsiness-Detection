@@ -17,16 +17,16 @@ export function TabBarIcon({ emoji, color, focused }: TabBarIconProps) {
 
 const styles = StyleSheet.create({
   container: {
-    width: 42,
-    height: 30,
+    width: 36,
+    height: 24,
     alignItems: "center",
     justifyContent: "center",
-    borderRadius: 15,
+    borderRadius: 8,
   },
   containerFocused: {
     backgroundColor: "rgba(56, 189, 248, 0.16)",
   },
   emoji: {
-    fontSize: 18,
+    fontSize: 16,
   },
 });
