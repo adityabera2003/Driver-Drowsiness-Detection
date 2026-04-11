@@ -21,7 +21,7 @@ const sessions = [
   { label: "Longest safe stretch", value: "2h 15m" },
 ];
 
-const monitorRoute = "/monitor" as Href;
+const monitorRoute = "/(tabs)/monitor" as Href;
 
 export function HomeScreen() {
   const router = useRouter();

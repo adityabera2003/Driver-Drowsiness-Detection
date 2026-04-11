@@ -66,18 +66,18 @@ const GRIP_WEIGHT = 0.4;
 const ALERT_ON_THRESHOLD = 0.5;
 const ALERT_OFF_THRESHOLD = 0.35;
 const ALERT_COOLDOWN_MS = 6000;
-const FRAME_WINDOW_SIZE = 50;
-const FRAME_PROCESSING_FPS = 5;
+const YAWN_WINDOW_SIZE = 12;
+const INFERENCE_RATE_FPS = 1;
 
 const listeners = new Set<MonitoringSessionListener>();
 
 let lastAlertAt = 0;
-let frameWindowIndex = 0;
-let eyeWindowSum = 0;
+let totalFrames = 0;
+let closedEyeFrames = 0;
+let yawnWindowIndex = 0;
 let yawnWindowSum = 0;
 
-const eyeWindow = new Array<number>(FRAME_WINDOW_SIZE).fill(0);
-const yawnWindow = new Array<number>(FRAME_WINDOW_SIZE).fill(0);
+const yawnWindow = new Array<number>(YAWN_WINDOW_SIZE).fill(0);
 
 let monitoringSessionState: MonitoringSessionState = {
   alertActive: false,
@@ -236,10 +236,10 @@ const updateScore = (reasonHint?: string, recordSample = false) => {
 };
 
 const resetLiveState = () => {
-  eyeWindow.fill(0);
   yawnWindow.fill(0);
-  frameWindowIndex = 0;
-  eyeWindowSum = 0;
+  totalFrames = 0;
+  closedEyeFrames = 0;
+  yawnWindowIndex = 0;
   yawnWindowSum = 0;
 
   monitoringSessionState = {
@@ -367,21 +367,20 @@ export const stopSession = async () => {
 };
 
 export const onFrame = (frame: MonitoringFrameResult) => {
-  eyeWindowSum -= eyeWindow[frameWindowIndex];
-  yawnWindowSum -= yawnWindow[frameWindowIndex];
+  totalFrames += 1;
+  if (frame.hasEyeClosed) {
+    closedEyeFrames += 1;
+  }
 
-  const nextEyeValue = frame.hasEyeClosed ? 1 : 0;
   const nextYawnValue = frame.hasYawn ? 1 : 0;
-  eyeWindow[frameWindowIndex] = nextEyeValue;
-  yawnWindow[frameWindowIndex] = nextYawnValue;
-  eyeWindowSum += nextEyeValue;
+  yawnWindowSum -= yawnWindow[yawnWindowIndex];
+  yawnWindow[yawnWindowIndex] = nextYawnValue;
   yawnWindowSum += nextYawnValue;
-  frameWindowIndex = (frameWindowIndex + 1) % FRAME_WINDOW_SIZE;
+  yawnWindowIndex = (yawnWindowIndex + 1) % YAWN_WINDOW_SIZE;
 
-  const perclos = eyeWindowSum / FRAME_WINDOW_SIZE;
-  const yawnRate = yawnWindowSum / (FRAME_WINDOW_SIZE / FRAME_PROCESSING_FPS);
-  const yawnScore = Math.min(1, yawnRate / FRAME_PROCESSING_FPS);
-  const eyeScore = clamp01(0.7 * perclos + 0.3 * yawnScore);
+  const eyeScore = totalFrames > 0 ? closedEyeFrames / totalFrames : 0;
+  const perclos = eyeScore;
+  const yawnRate = yawnWindowSum / (YAWN_WINDOW_SIZE / INFERENCE_RATE_FPS);
 
   monitoringSessionState = {
     ...monitoringSessionState,

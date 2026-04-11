@@ -11,7 +11,6 @@ export { MODEL_INPUT_HEIGHT, MODEL_INPUT_WIDTH };
 export const MODEL_LABELS = ["eyeclosed", "yawn"] as const;
 
 export type DrowsinessDetection = YoloDetection & {
-  confidence: number;
   label: (typeof MODEL_LABELS)[number];
 };
 
@@ -24,10 +23,14 @@ export type DrowsinessFrameResult = {
 };
 
 function isNumericTensor(value: unknown): value is ArrayLike<number | bigint> {
+  "worklet";
+
   return typeof value === "object" && value !== null && "length" in value;
 }
 
 export function parseYoloDetections(outputs: unknown[]): DrowsinessFrameResult {
+  "worklet";
+
   const firstTensor = outputs[0];
 
   if (!isNumericTensor(firstTensor)) {
@@ -44,10 +47,9 @@ export function parseYoloDetections(outputs: unknown[]): DrowsinessFrameResult {
   const detections = parsed.detections
     .map((detection) => ({
       ...detection,
-      confidence: detection.score,
       label: MODEL_LABELS[detection.classId],
     }))
-    .sort((left, right) => right.confidence - left.confidence);
+    .sort((left, right) => right.score - left.score || right.confidence - left.confidence);
 
   return {
     detections,
