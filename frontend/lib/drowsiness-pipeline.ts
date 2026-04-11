@@ -15,6 +15,8 @@ const OBJECTNESS_OFFSET = 4 * MODEL_DETECTION_COUNT;
 const EYE_CLOSED_OFFSET = 5 * MODEL_DETECTION_COUNT;
 const YAWN_OFFSET = 6 * MODEL_DETECTION_COUNT;
 const YOLO_SCORE_THRESHOLD = 0.3;
+const YOLO_NMS_THRESHOLD = 0.45;
+const YOLO_MAX_DETECTIONS = 6;
 
 const WINDOW_SIZE = 120;
 const FPS = 5;
@@ -43,11 +45,16 @@ export type YoloDetectionFlags = {
 
 export type YoloDetection = {
   classId: 0 | 1;
+  confidence: number;
   score: number;
   x: number;
   y: number;
   width: number;
   height: number;
+  left: number;
+  top: number;
+  right: number;
+  bottom: number;
 };
 
 export type DrowsinessPipelineResult = {
@@ -67,6 +74,8 @@ const yawnWindow = new Array<number>(WINDOW_SIZE).fill(0);
 let windowIndex = 0;
 let eyeSum = 0;
 let yawnSum = 0;
+
+const clamp01 = (value: number) => Math.min(1, Math.max(0, value));
 
 function decodeBase64(base64: string) {
   const binary = atob(base64);
@@ -182,7 +191,70 @@ function asNumberArray(output: unknown): ArrayLike<number | bigint> {
   throw new Error("YOLO output tensor is missing or not array-like.");
 }
 
+const getIntersectionOverUnion = (left: YoloDetection, right: YoloDetection) => {
+  "worklet";
+
+  const x1 = Math.max(left.left, right.left);
+  const y1 = Math.max(left.top, right.top);
+  const x2 = Math.min(left.right, right.right);
+  const y2 = Math.min(left.bottom, right.bottom);
+  const intersectionWidth = Math.max(0, x2 - x1);
+  const intersectionHeight = Math.max(0, y2 - y1);
+  const intersectionArea = intersectionWidth * intersectionHeight;
+
+  if (intersectionArea <= 0) {
+    return 0;
+  }
+
+  const leftArea = Math.max(0, left.right - left.left) * Math.max(0, left.bottom - left.top);
+  const rightArea =
+    Math.max(0, right.right - right.left) * Math.max(0, right.bottom - right.top);
+  const unionArea = leftArea + rightArea - intersectionArea;
+
+  if (unionArea <= 0) {
+    return 0;
+  }
+
+  return intersectionArea / unionArea;
+};
+
+const applyNms = (detections: YoloDetection[], iouThreshold: number) => {
+  "worklet";
+
+  const sorted = [...detections].sort((left, right) => {
+    const scoreDelta = right.score - left.score;
+    if (scoreDelta !== 0) {
+      return scoreDelta;
+    }
+
+    return right.confidence - left.confidence;
+  });
+  const selected: YoloDetection[] = [];
+
+  while (sorted.length > 0) {
+    const candidate = sorted.shift();
+
+    if (!candidate) {
+      break;
+    }
+
+    const overlapsExisting = selected.some(
+      (existing) =>
+        existing.classId === candidate.classId &&
+        getIntersectionOverUnion(existing, candidate) > iouThreshold,
+    );
+
+    if (!overlapsExisting) {
+      selected.push(candidate);
+    }
+  }
+
+  return selected;
+};
+
 export function parseYOLOOutput(rawOutput: ArrayLike<number | bigint>) {
+  "worklet";
+
   // Decode YOLO output shaped as [1, 7, 8400], flattened attributes-first.
   const expectedLength = MODEL_OUTPUT_ATTRIBUTES * MODEL_DETECTION_COUNT;
   if (rawOutput.length < expectedLength) {
@@ -193,7 +265,7 @@ export function parseYOLOOutput(rawOutput: ArrayLike<number | bigint>) {
 
   let hasEyeClosed = false;
   let hasYawn = false;
-  const detections: YoloDetection[] = [];
+  const candidates: YoloDetection[] = [];
 
   for (let index = 0; index < MODEL_DETECTION_COUNT; index += 1) {
     const x = Number(rawOutput[index] ?? 0);
@@ -201,41 +273,38 @@ export function parseYOLOOutput(rawOutput: ArrayLike<number | bigint>) {
     const width = Number(rawOutput[index + 2 * MODEL_DETECTION_COUNT] ?? 0);
     const height = Number(rawOutput[index + 3 * MODEL_DETECTION_COUNT] ?? 0);
     const conf = Number(rawOutput[index + OBJECTNESS_OFFSET] ?? 0);
-    const eyeClosedProbability = Number(rawOutput[index + EYE_CLOSED_OFFSET] ?? 0);
-    const yawnProbability = Number(rawOutput[index + YAWN_OFFSET] ?? 0);
-    const classScore = Math.max(eyeClosedProbability, yawnProbability);
-    const score = conf * classScore;
+    const class1 = Number(rawOutput[index + EYE_CLOSED_OFFSET] ?? 0);
+    const class2 = Number(rawOutput[index + YAWN_OFFSET] ?? 0);
+    const classId = class1 >= class2 ? 0 : 1;
+    const score = Math.max(class1, class2);
 
-    if (score <= YOLO_SCORE_THRESHOLD) {
+    if (conf <= 0 || score < YOLO_SCORE_THRESHOLD || width <= 0 || height <= 0) {
       continue;
     }
 
-    if (eyeClosedProbability >= yawnProbability) {
-      hasEyeClosed = true;
-      detections.push({
-        classId: 0,
-        score,
-        x,
-        y,
-        width,
-        height,
-      });
-    } else {
-      hasYawn = true;
-      detections.push({
-        classId: 1,
-        score,
-        x,
-        y,
-        width,
-        height,
-      });
-    }
+    const left = clamp01((x - width / 2) / MODEL_INPUT_WIDTH);
+    const top = clamp01((y - height / 2) / MODEL_INPUT_HEIGHT);
+    const right = clamp01((x + width / 2) / MODEL_INPUT_WIDTH);
+    const bottom = clamp01((y + height / 2) / MODEL_INPUT_HEIGHT);
 
-    if (hasEyeClosed && hasYawn) {
-      break;
-    }
+    candidates.push({
+      classId,
+      confidence: conf,
+      score,
+      x,
+      y,
+      width,
+      height,
+      left,
+      top,
+      right,
+      bottom,
+    });
   }
+
+  const detections = applyNms(candidates, YOLO_NMS_THRESHOLD).slice(0, YOLO_MAX_DETECTIONS);
+  hasEyeClosed = detections.some((detection) => detection.classId === 0);
+  hasYawn = detections.some((detection) => detection.classId === 1);
 
   return {
     hasEyeClosed,

@@ -14,7 +14,7 @@ import {
   TripSummary,
 } from "../services/monitoringSession";
 
-const monitorRoute = "/monitor" as Href;
+const monitorRoute = "/(tabs)/monitor" as Href;
 
 const formatDuration = (durationSeconds: number) => {
   const hours = Math.floor(durationSeconds / 3600);
