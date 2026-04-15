@@ -34,8 +34,9 @@ import {
   DrowsinessFrameResult,
   MODEL_INPUT_HEIGHT,
   MODEL_INPUT_WIDTH,
-  parseYoloDetections,
+  processModelOutput,
 } from "../lib/drowsiness-model";
+import { resetDrowsinessPipeline } from "../lib/drowsiness-pipeline";
 import { useBLE } from "../hooks/useBLE";
 import {
   getFocusScore,
@@ -54,12 +55,41 @@ type DetectionSnapshot = DrowsinessFrameResult & {
   inferenceAt: number;
 };
 
+type InputDebugSnapshot = {
+  dataType: "float32";
+  expectedShape: [number, number, number];
+  frameHeight: number;
+  framePixelFormat: string;
+  frameWidth: number;
+  inputLength: number;
+  maxValue: number;
+  meanValue: number;
+  minValue: number;
+  pixelFormat: "rgb";
+};
+
 const CAMERA_PREVIEW_FPS = 30;
 const MAX_INFERENCE_RATE_FPS = 1;
 const INFERENCE_INTERVAL_MS = 1000 / MAX_INFERENCE_RATE_FPS;
 const FRAME_PROCESSOR_ERROR_COOLDOWN_MS = 5000;
+const CAMERA_SESSION_RETRY_COOLDOWN_MS = 1500;
+const INPUT_DEBUG_LOG_INTERVAL_MS = 5000;
+const INPUT_DEBUG_SAMPLE_SIZE = 96;
 const EMPTY_DETECTION_SNAPSHOT: DetectionSnapshot = {
+  debug: {
+    detectionCount: 0,
+    maxObjectness: 0,
+    maxScore: 0,
+    preNmsCount: 0,
+  },
   detections: [],
+  fatigueMetrics: {
+    fatigueScore: 0,
+    fatigueScoreRaw: 0,
+    isDrowsy: false,
+    perclos: 0,
+    yawnRate: 0,
+  },
   eyeClosed: false,
   inferenceAt: 0,
   isDrowsy: false,
@@ -161,8 +191,12 @@ export function MonitoringScreen() {
   const { resize } = useResizePlugin();
   const modelLoadingRef = useRef(false);
   const lastFrameProcessorErrorAtRef = useRef(0);
+  const lastCameraSessionRetryAtRef = useRef(0);
   const lastInferenceAt = useSharedValue(0);
-  const cachedDetection = useSharedValue<DetectionSnapshot>(EMPTY_DETECTION_SNAPSHOT);
+  const lastInputDebugAt = useSharedValue(0);
+  const [cameraSessionMode, setCameraSessionMode] = useState<"preferred" | "compatible">(
+    "preferred",
+  );
   const [model, setModel] = useState<LoadedModel | null>(null);
   const [modelError, setModelError] = useState<string | null>(null);
   const [endingTrip, setEndingTrip] = useState(false);
@@ -177,13 +211,14 @@ export function MonitoringScreen() {
   const { connect, connectionStatus, data, disconnect, error, isConnected, stateTone } =
     useBLE();
 
+  const selectedCameraFormat =
+    cameraSessionMode === "preferred" ? cameraFormat : undefined;
   const modelReady = Boolean(model);
   const cameraPreviewReady =
     isFocused &&
     session.cameraEnabled &&
     hasPermission &&
-    Boolean(device) &&
-    Boolean(cameraFormat);
+    Boolean(device);
   const cameraProcessingReady = cameraPreviewReady && modelReady;
   const bleState = data?.state ?? "UNKNOWN";
   const bleStateColor = getBleStateColor(bleState);
@@ -191,12 +226,11 @@ export function MonitoringScreen() {
   const isBusy = isBleBusy(connectionStatus);
   const focusScore = getFocusScore(session);
   const scorePercent = Math.round(session.weightedScore * 100);
-  const eyeScorePercent = Math.round(session.eyeScore * 100);
   const gripScorePercent = Math.round(session.gripScore * 100);
   const cameraStatus = getCameraStatus(
     hasPermission,
     Boolean(device),
-    Boolean(cameraFormat),
+    cameraSessionMode === "preferred" ? Boolean(cameraFormat) : true,
     modelReady,
     session.cameraEnabled,
   );
@@ -209,10 +243,27 @@ export function MonitoringScreen() {
     );
     setDetectionSnapshot(result);
     onFrame({
+      fatigueScore: result.fatigueMetrics.fatigueScore,
       hasEyeClosed: result.eyeClosed,
       hasYawn: result.yawning,
+      perclos: result.fatigueMetrics.perclos,
+      yawnRate: result.fatigueMetrics.yawnRate,
     });
   }, []);
+
+  const handleModelOutput = useCallback((outputTensor: unknown, inferenceAt: number) => {
+    const result = processModelOutput(
+      outputTensor && typeof outputTensor === "object" && "length" in outputTensor
+        ? (outputTensor as Parameters<typeof processModelOutput>[0])
+        : null,
+      { timestampMs: inferenceAt },
+    );
+
+    handleFrameResult({
+      ...result,
+      inferenceAt,
+    });
+  }, [handleFrameResult]);
 
   const handleFrameProcessorError = useCallback((message: string) => {
     const now = Date.now();
@@ -225,14 +276,70 @@ export function MonitoringScreen() {
     setModelError("Detection temporarily unavailable.");
   }, []);
 
+  const handleInputDebug = useCallback((snapshot: InputDebugSnapshot) => {
+    console.log("[DrowsinessPipeline] input diagnostics", snapshot);
+  }, []);
+
+  const handleCameraError = useCallback((error: { code?: string; message?: string }) => {
+    const message = error.message ?? "Unable to configure camera session.";
+    const isInvalidOutputConfiguration = error.code === "session/invalid-output-configuration";
+
+    console.warn("Camera session warning:", error.code ?? "unknown", message);
+
+    if (isInvalidOutputConfiguration && cameraSessionMode === "preferred") {
+      const now = Date.now();
+      if (now - lastCameraSessionRetryAtRef.current > CAMERA_SESSION_RETRY_COOLDOWN_MS) {
+        lastCameraSessionRetryAtRef.current = now;
+        setCameraSessionMode("compatible");
+        setModelError("Using camera compatibility mode on this device.");
+        return;
+      }
+    }
+
+    setModelError(message);
+  }, [cameraSessionMode]);
+
   const reportFrameResult = useMemo(
-    () => Worklets.createRunOnJS(handleFrameResult),
-    [handleFrameResult],
+    () => Worklets.createRunOnJS(handleModelOutput),
+    [handleModelOutput],
   );
   const reportFrameProcessorError = useMemo(
     () => Worklets.createRunOnJS(handleFrameProcessorError),
     [handleFrameProcessorError],
   );
+  const reportInputDebug = useMemo(
+    () => Worklets.createRunOnJS(handleInputDebug),
+    [handleInputDebug],
+  );
+
+  useEffect(() => {
+    let cancelled = false;
+
+    const ensurePermission = async () => {
+      const permission = await Camera.requestCameraPermission();
+
+      if (cancelled) {
+        return;
+      }
+
+      if (permission !== "granted") {
+        setModelError("Camera permission required");
+        return;
+      }
+
+      if (!hasPermission) {
+        await requestPermission();
+      }
+    };
+
+    if (isFocused) {
+      void ensurePermission();
+    }
+
+    return () => {
+      cancelled = true;
+    };
+  }, [hasPermission, isFocused, requestPermission]);
 
   const frameProcessor = useFrameProcessor(
     (frame) => {
@@ -262,15 +369,46 @@ export function MonitoringScreen() {
           pixelFormat: "rgb",
           dataType: "float32",
         });
-        const outputs = model.runSync([input]);
-        const parsed = parseYoloDetections(outputs);
-        const snapshot = {
-          ...parsed,
-          inferenceAt: Date.now(),
-        };
 
-        cachedDetection.value = snapshot;
-        reportFrameResult(snapshot);
+        if (now - lastInputDebugAt.value >= INPUT_DEBUG_LOG_INTERVAL_MS) {
+          lastInputDebugAt.value = now;
+
+          let minValue = Number.POSITIVE_INFINITY;
+          let maxValue = Number.NEGATIVE_INFINITY;
+          let sumValue = 0;
+          const sampleCount = Math.min(INPUT_DEBUG_SAMPLE_SIZE, input.length);
+          const stride =
+            sampleCount > 0 ? Math.max(1, Math.floor(input.length / sampleCount)) : 1;
+          let observedCount = 0;
+
+          for (
+            let index = 0;
+            index < input.length && observedCount < sampleCount;
+            index += stride
+          ) {
+            const value = input[index] ?? 0;
+            minValue = Math.min(minValue, value);
+            maxValue = Math.max(maxValue, value);
+            sumValue += value;
+            observedCount += 1;
+          }
+
+          reportInputDebug({
+            dataType: "float32",
+            expectedShape: [MODEL_INPUT_HEIGHT, MODEL_INPUT_WIDTH, 3],
+            frameHeight: frame.height,
+            framePixelFormat: frame.pixelFormat,
+            frameWidth: frame.width,
+            inputLength: input.length,
+            maxValue: Number((observedCount > 0 ? maxValue : 0).toFixed(4)),
+            meanValue: Number((observedCount > 0 ? sumValue / observedCount : 0).toFixed(4)),
+            minValue: Number((observedCount > 0 ? minValue : 0).toFixed(4)),
+            pixelFormat: "rgb",
+          });
+        }
+
+        const outputs = model.runSync([input]);
+        reportFrameResult(outputs[0], Date.now());
       } catch (error) {
         const message =
           error instanceof Error ? error.message : "Unknown frame processing error";
@@ -278,17 +416,20 @@ export function MonitoringScreen() {
       }
     },
     [
-      cachedDetection,
       lastInferenceAt,
+      lastInputDebugAt,
       model,
       reportFrameProcessorError,
       reportFrameResult,
+      reportInputDebug,
       resize,
     ],
   );
 
   useEffect(() => {
     if (isFocused && !endingTrip && !session.tripStartedAt) {
+      setCameraSessionMode("preferred");
+      resetDrowsinessPipeline();
       startSession();
     }
   }, [endingTrip, isFocused, session.tripStartedAt]);
@@ -302,10 +443,7 @@ export function MonitoringScreen() {
       }
 
       if (!hasPermission) {
-        const granted = await requestPermission();
-        if (!granted) {
-          return;
-        }
+        return;
       }
 
       try {
@@ -361,10 +499,13 @@ export function MonitoringScreen() {
     return () => {
       Vibration.cancel();
       lastInferenceAt.value = 0;
-      cachedDetection.value = EMPTY_DETECTION_SNAPSHOT;
+      lastInputDebugAt.value = 0;
+      lastCameraSessionRetryAtRef.current = 0;
+      setCameraSessionMode("preferred");
+      resetDrowsinessPipeline();
       setDetectionSnapshot(EMPTY_DETECTION_SNAPSHOT);
     };
-  }, [cachedDetection, isFocused, lastInferenceAt]);
+  }, [isFocused, lastInferenceAt, lastInputDebugAt]);
 
   const handleEndTrip = async () => {
     setEndingTrip(true);
@@ -388,6 +529,12 @@ export function MonitoringScreen() {
           The camera stays smooth at 30 FPS while YOLO inference runs once per second.
         </Text>
       </View>
+
+      {!hasPermission ? (
+        <View style={styles.permissionBanner}>
+          <Text style={styles.permissionBannerText}>Camera permission required</Text>
+        </View>
+      ) : null}
 
       <View style={styles.mainPanel}>
         <ScorePanel
@@ -415,13 +562,17 @@ export function MonitoringScreen() {
         <StatsPanel
           detectionAge={detectionAge}
           detectionLabel={detectionSnapshot.topDetection?.label ?? "None"}
-          eyeScore={eyeScorePercent}
+          detectionCount={detectionSnapshot.debug.detectionCount}
+          fatigueScore={Math.round(detectionSnapshot.fatigueMetrics.fatigueScore * 100)}
           eyeStatus={eyeStatus}
           frameStatus={session.lastFrameAt ? "Receiving detections" : "Waiting for detections"}
-          perclos={session.perclos}
+          maxObjectness={detectionSnapshot.debug.maxObjectness}
+          maxScore={detectionSnapshot.debug.maxScore}
+          perclos={detectionSnapshot.fatigueMetrics.perclos}
+          preNmsCount={detectionSnapshot.debug.preNmsCount}
           weightedScore={scorePercent}
-          yawning={session.yawning}
-          yawnRate={session.yawnRate}
+          yawning={detectionSnapshot.yawning}
+          yawnRate={detectionSnapshot.fatigueMetrics.yawnRate}
         />
       </View>
 
@@ -432,9 +583,11 @@ export function MonitoringScreen() {
         cameraStatus={cameraStatus}
         detectionSnapshot={detectionSnapshot}
         device={device}
-        format={cameraFormat}
+        format={selectedCameraFormat}
         frameProcessor={frameProcessor}
+        onCameraError={handleCameraError}
         modelError={modelError}
+        sessionMode={cameraSessionMode}
       />
 
       <View pointerEvents="box-none" style={styles.endTripBar}>
@@ -469,6 +622,8 @@ type FloatingCameraProps = {
   format: ReturnType<typeof useCameraFormat>;
   frameProcessor: ReturnType<typeof useFrameProcessor>;
   modelError: string | null;
+  onCameraError: (error: { code?: string; message?: string }) => void;
+  sessionMode: "preferred" | "compatible";
 };
 
 function FloatingCamera({
@@ -481,6 +636,8 @@ function FloatingCamera({
   format,
   frameProcessor,
   modelError,
+  onCameraError,
+  sessionMode,
 }: FloatingCameraProps) {
   const [previewSize, setPreviewSize] = useState<PreviewSize>({ height: 0, width: 0 });
 
@@ -491,15 +648,16 @@ function FloatingCamera({
 
   return (
     <View style={styles.floatingCamera} onLayout={handleLayout}>
-      {device && format ? (
+      {device ? (
         <Camera
           audio={false}
           device={device}
-          enableBufferCompression={false}
+          enableBufferCompression={sessionMode === "preferred" ? false : undefined}
           format={format}
-          fps={CAMERA_PREVIEW_FPS}
+          fps={sessionMode === "preferred" ? CAMERA_PREVIEW_FPS : undefined}
           frameProcessor={cameraProcessingReady ? frameProcessor : undefined}
           isActive={cameraPreviewReady}
+          onError={onCameraError}
           photo={false}
           resizeMode="cover"
           style={styles.camera}
@@ -526,6 +684,22 @@ function FloatingCamera({
             <HudLine
               label="Yawn"
               value={cameraProcessingReady ? (detectionSnapshot.yawning ? "Yes" : "No") : "--"}
+            />
+            <HudLine
+              label="Obj/Score"
+              value={
+                cameraProcessingReady
+                  ? `${detectionSnapshot.debug.maxObjectness.toFixed(2)}/${detectionSnapshot.debug.maxScore.toFixed(2)}`
+                  : "--"
+              }
+            />
+            <HudLine
+              label="Boxes"
+              value={
+                cameraProcessingReady
+                  ? `${detectionSnapshot.debug.detectionCount}/${detectionSnapshot.debug.preNmsCount}`
+                  : "--"
+              }
             />
             <HudLine label="Alert" value={alertActive ? "Active" : "Normal"} />
           </View>
@@ -702,11 +876,15 @@ function GripPanel({
 
 type StatsPanelProps = {
   detectionAge: string;
+  detectionCount: number;
   detectionLabel: string;
-  eyeScore: number;
   eyeStatus: string;
+  fatigueScore: number;
   frameStatus: string;
+  maxObjectness: number;
+  maxScore: number;
   perclos: number;
+  preNmsCount: number;
   weightedScore: number;
   yawning: boolean;
   yawnRate: number;
@@ -714,11 +892,15 @@ type StatsPanelProps = {
 
 function StatsPanel({
   detectionAge,
+  detectionCount,
   detectionLabel,
-  eyeScore,
   eyeStatus,
+  fatigueScore,
   frameStatus,
+  maxObjectness,
+  maxScore,
   perclos,
+  preNmsCount,
   weightedScore,
   yawning,
   yawnRate,
@@ -733,7 +915,7 @@ function StatsPanel({
           value={`${MAX_INFERENCE_RATE_FPS.toFixed(0)} FPS`}
           tone="accent"
         />
-        <MetricPill label="Eye score" value={`${eyeScore}%`} />
+        <MetricPill label="ML score" value={`${fatigueScore}%`} />
         <MetricPill
           label="Eye status"
           value={eyeStatus}
@@ -743,6 +925,10 @@ function StatsPanel({
         <MetricPill label="Yawn rate" value={yawnRate.toFixed(2)} />
         <MetricPill label="Yawning" value={yawning ? "Yes" : "No"} tone={yawning ? "danger" : "default"} />
         <MetricPill label="Detection" value={detectionLabel} />
+        <MetricPill label="Detections" value={detectionCount.toString()} />
+        <MetricPill label="Top-K" value={preNmsCount.toString()} />
+        <MetricPill label="Max obj" value={maxObjectness.toFixed(2)} />
+        <MetricPill label="Max score" value={maxScore.toFixed(2)} />
         <MetricPill label="Age" value={detectionAge} />
         <MetricPill label="Final score" value={`${weightedScore}%`} tone={weightedScore >= 50 ? "danger" : "accent"} />
       </View>
@@ -807,6 +993,20 @@ const styles = StyleSheet.create({
   mainPanel: {
     flex: 1,
     gap: 12,
+  },
+  permissionBanner: {
+    borderWidth: 1,
+    borderColor: "rgba(251, 113, 133, 0.35)",
+    borderRadius: 8,
+    paddingHorizontal: 14,
+    paddingVertical: 10,
+    marginBottom: 12,
+    backgroundColor: "rgba(127, 29, 29, 0.35)",
+  },
+  permissionBannerText: {
+    color: "#fecdd3",
+    fontSize: 13,
+    fontWeight: "800",
   },
   scorePanel: {
     borderWidth: 1,

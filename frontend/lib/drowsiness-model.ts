@@ -1,7 +1,12 @@
 import {
+  FatigueMetrics,
+  getClassLabel,
   MODEL_INPUT_HEIGHT,
   MODEL_INPUT_WIDTH,
-  parseYOLOOutput,
+  PipelineDebugMetrics,
+  processFrame,
+  ProcessFrameResult,
+  RawTensorLike,
   YoloDetection,
 } from "./drowsiness-pipeline";
 
@@ -15,47 +20,84 @@ export type DrowsinessDetection = YoloDetection & {
 };
 
 export type DrowsinessFrameResult = {
+  debug: PipelineDebugMetrics;
   detections: DrowsinessDetection[];
+  fatigueMetrics: FatigueMetrics;
   eyeClosed: boolean;
   isDrowsy: boolean;
   topDetection: DrowsinessDetection | null;
   yawning: boolean;
 };
 
-function isNumericTensor(value: unknown): value is ArrayLike<number | bigint> {
-  "worklet";
-
+function isNumericTensor(value: unknown): value is RawTensorLike {
   return typeof value === "object" && value !== null && "length" in value;
 }
 
-export function parseYoloDetections(outputs: unknown[]): DrowsinessFrameResult {
-  "worklet";
-
+export function getOutputTensor(outputs: unknown[]): RawTensorLike | null {
   const firstTensor = outputs[0];
 
   if (!isNumericTensor(firstTensor)) {
-    return {
-      detections: [],
-      eyeClosed: false,
-      isDrowsy: false,
-      topDetection: null,
-      yawning: false,
-    };
+    return null;
   }
 
-  const parsed = parseYOLOOutput(firstTensor);
-  const detections = parsed.detections
+  return firstTensor;
+}
+
+function toLabeledDetection(detection: YoloDetection): DrowsinessDetection {
+  return {
+    ...detection,
+    label: getClassLabel(detection.classId),
+  };
+}
+
+function emptyFrameResult(): DrowsinessFrameResult {
+  return {
+    debug: {
+      detectionCount: 0,
+      maxObjectness: 0,
+      maxScore: 0,
+      preNmsCount: 0,
+    },
+    detections: [],
+    fatigueMetrics: {
+      fatigueScore: 0,
+      fatigueScoreRaw: 0,
+      isDrowsy: false,
+      perclos: 0,
+      yawnRate: 0,
+    },
+    eyeClosed: false,
+    isDrowsy: false,
+    topDetection: null,
+    yawning: false,
+  };
+}
+
+function mapProcessResult(result: ProcessFrameResult): DrowsinessFrameResult {
+  const detections = result.detections
     .map((detection) => ({
-      ...detection,
-      label: MODEL_LABELS[detection.classId],
+      ...toLabeledDetection(detection),
     }))
-    .sort((left, right) => right.score - left.score || right.confidence - left.confidence);
+    .sort((left, right) => right.score - left.score || left.index - right.index);
 
   return {
+    debug: result.debug,
     detections,
-    eyeClosed: parsed.hasEyeClosed,
-    isDrowsy: parsed.hasEyeClosed || parsed.hasYawn,
-    topDetection: detections[0] ?? null,
-    yawning: parsed.hasYawn,
+    fatigueMetrics: result.fatigueMetrics,
+    eyeClosed: result.features.eyeClosed,
+    isDrowsy: result.fatigueMetrics.isDrowsy,
+    topDetection: result.topDetection ? toLabeledDetection(result.topDetection) : null,
+    yawning: result.features.yawnDetected,
   };
+}
+
+export function processModelOutput(
+  outputTensor: RawTensorLike | null,
+  options?: { timestampMs?: number },
+): DrowsinessFrameResult {
+  if (!outputTensor) {
+    return emptyFrameResult();
+  }
+
+  return mapProcessResult(processFrame(outputTensor, options));
 }

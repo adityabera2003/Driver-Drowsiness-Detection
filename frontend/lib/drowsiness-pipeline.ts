@@ -1,199 +1,193 @@
-import * as ImageManipulator from "expo-image-manipulator";
-import { PNG } from "pngjs/browser";
-
 export const MODEL_INPUT_WIDTH = 640;
 export const MODEL_INPUT_HEIGHT = 640;
-export const MODEL_INPUT_CHANNELS = 3;
 export const MODEL_DETECTION_COUNT = 8400;
 export const MODEL_OUTPUT_ATTRIBUTES = 7;
 
-const INPUT_TENSOR_SIZE =
-  MODEL_INPUT_WIDTH * MODEL_INPUT_HEIGHT * MODEL_INPUT_CHANNELS;
-const RAW_RGBA_SIZE = MODEL_INPUT_WIDTH * MODEL_INPUT_HEIGHT * 4;
-const RAW_RGB_SIZE = INPUT_TENSOR_SIZE;
-const OBJECTNESS_OFFSET = 4 * MODEL_DETECTION_COUNT;
-const EYE_CLOSED_OFFSET = 5 * MODEL_DETECTION_COUNT;
-const YAWN_OFFSET = 6 * MODEL_DETECTION_COUNT;
-const YOLO_SCORE_THRESHOLD = 0.3;
-const YOLO_NMS_THRESHOLD = 0.45;
-const YOLO_MAX_DETECTIONS = 6;
+const OBJECTNESS_THRESHOLD = 0.4;
+const DEFAULT_SCORE_THRESHOLD = 0.4;
+const NMS_IOU_THRESHOLD = 0.45;
+const MAX_DETECTIONS = 8;
+const MAX_CANDIDATES_BEFORE_NMS = 20;
+const EYE_SMOOTHING_WINDOW = 10;
+const EYE_CLOSED_STABLE_RATIO = 0.6;
+const PERCLOS_WINDOW_FRAMES = 30;
+const YAWN_WINDOW_MS = 60_000;
+const FATIGUE_SMOOTHING_ALPHA = 0.35;
+const FATIGUE_ALERT_THRESHOLD = 0.55;
+const DEBUG_PIPELINE_LOG_INTERVAL_MS = 5000;
+const DEBUG_DETECTION_LOG_LIMIT = 5;
 
-const WINDOW_SIZE = 120;
-const FPS = 5;
-const W_PERCLOS = 0.7;
-const W_YAWN = 0.3;
-const THRESHOLD = 0.5;
-const YAWN_WINDOW_SECONDS = WINDOW_SIZE / FPS;
-
-type TfliteModel = {
-  run(inputs: Float32Array[]): Promise<unknown[]> | unknown[];
+const CLASS_SCORE_THRESHOLDS: Record<DrowsinessClassId, number> = {
+  0: 0.4,
+  1: 0.4,
 };
 
-export type DrowsinessFrame =
-  | string
-  | Uint8Array
-  | {
-      base64?: string | null;
-      uri?: string | null;
-    };
+const CLASS_LABELS = {
+  0: "eyeclosed",
+  1: "yawn",
+} as const;
 
-export type YoloDetectionFlags = {
-  hasEyeClosed: boolean;
-  hasYawn: boolean;
-  detections: YoloDetection[];
-};
+const FATIGUE_WEIGHTS = {
+  perclos: 0.7,
+  yawn: 0.3,
+} as const;
+
+type RawTensorValue = number | bigint;
+type TensorLayout = "anchors-first" | "attributes-first";
+
+export type DrowsinessClassId = 0 | 1;
+
+export type RawTensorLike = ArrayLike<RawTensorValue>;
 
 export type YoloDetection = {
-  classId: 0 | 1;
-  confidence: number;
+  bottom: number;
+  classId: DrowsinessClassId;
+  classProbability: number;
+  height: number;
+  index: number;
+  left: number;
+  objectness: number;
+  right: number;
   score: number;
+  top: number;
+  width: number;
   x: number;
   y: number;
-  width: number;
-  height: number;
-  left: number;
-  top: number;
-  right: number;
-  bottom: number;
 };
 
-export type DrowsinessPipelineResult = {
+export type DrowsinessFeatures = {
+  eyeClosed: boolean;
+  yawnDetected: boolean;
+};
+
+export type FatigueMetrics = {
+  fatigueScore: number;
+  fatigueScoreRaw: number;
   isDrowsy: boolean;
   perclos: number;
   yawnRate: number;
-  score: number;
-  hasEyeClosed: boolean;
-  hasYawn: boolean;
-  detections: YoloDetection[];
 };
 
-const inputBuffer = new Float32Array(INPUT_TENSOR_SIZE);
-const eyeWindow = new Array<number>(WINDOW_SIZE).fill(0);
-const yawnWindow = new Array<number>(WINDOW_SIZE).fill(0);
+export type ProcessFrameResult = {
+  debug: PipelineDebugMetrics;
+  detections: YoloDetection[];
+  fatigueMetrics: FatigueMetrics;
+  features: DrowsinessFeatures;
+  topDetection: YoloDetection | null;
+};
 
-let windowIndex = 0;
-let eyeSum = 0;
-let yawnSum = 0;
+export type PipelineDebugMetrics = {
+  detectionCount: number;
+  maxObjectness: number;
+  maxScore: number;
+  preNmsCount: number;
+};
 
-const clamp01 = (value: number) => Math.min(1, Math.max(0, value));
+type PipelineState = {
+  eyeHistory: boolean[];
+  lastDebugLogAt: number;
+  eyeClosedWindow: number[];
+  eyeClosedWindowCount: number;
+  eyeClosedWindowIndex: number;
+  eyeClosedWindowSum: number;
+  smoothedFatigueScore: number;
+  streaks: Record<DrowsinessClassId, number>;
+  yawnEventActive: boolean;
+  yawnEventTimestamps: number[];
+};
 
-function decodeBase64(base64: string) {
-  const binary = atob(base64);
-  const bytes = new Uint8Array(binary.length);
+const pipelineState: PipelineState = {
+  eyeHistory: [],
+  lastDebugLogAt: 0,
+  eyeClosedWindow: new Array<number>(PERCLOS_WINDOW_FRAMES).fill(0),
+  eyeClosedWindowCount: 0,
+  eyeClosedWindowIndex: 0,
+  eyeClosedWindowSum: 0,
+  smoothedFatigueScore: 0,
+  streaks: {
+    0: 0,
+    1: 0,
+  },
+  yawnEventActive: false,
+  yawnEventTimestamps: [],
+};
 
-  for (let index = 0; index < binary.length; index += 1) {
-    bytes[index] = binary.charCodeAt(index);
-  }
+const clamp = (value: number, minimum: number, maximum: number) =>
+  Math.min(maximum, Math.max(minimum, value));
 
-  return bytes;
-}
+const clamp01 = (value: number) => clamp(value, 0, 1);
 
-function normalizeRawPixels(
-  pixels: Uint8Array,
-  sourceChannels: 3 | 4,
-  output: Float32Array,
+const asNumber = (value: RawTensorValue | undefined) => Number(value ?? 0);
+
+function readTensorValue(
+  output: RawTensorLike,
+  layout: TensorLayout,
+  detectionIndex: number,
+  attributeIndex: number,
 ) {
-  let outputIndex = 0;
-
-  for (let inputIndex = 0; inputIndex < pixels.length; inputIndex += sourceChannels) {
-    output[outputIndex] = pixels[inputIndex] / 255;
-    output[outputIndex + 1] = pixels[inputIndex + 1] / 255;
-    output[outputIndex + 2] = pixels[inputIndex + 2] / 255;
-    outputIndex += MODEL_INPUT_CHANNELS;
+  if (layout === "anchors-first") {
+    return asNumber(output[detectionIndex * MODEL_OUTPUT_ATTRIBUTES + attributeIndex]);
   }
 
-  return output;
+  return asNumber(output[attributeIndex * MODEL_DETECTION_COUNT + detectionIndex]);
 }
 
-async function getFrameBase64(frame: DrowsinessFrame) {
-  if (typeof frame === "string") {
-    const resized = await ImageManipulator.manipulateAsync(
-      frame,
-      [{ resize: { width: MODEL_INPUT_WIDTH, height: MODEL_INPUT_HEIGHT } }],
-      {
-        base64: true,
-        format: ImageManipulator.SaveFormat.PNG,
-      },
-    );
+function inferTensorLayout(output: RawTensorLike): TensorLayout {
+  const expectedLength = MODEL_DETECTION_COUNT * MODEL_OUTPUT_ATTRIBUTES;
 
-    return resized.base64 ?? null;
-  }
-
-  if ("base64" in frame && frame.base64) {
-    return frame.base64;
-  }
-
-  if ("uri" in frame && frame.uri) {
-    const resized = await ImageManipulator.manipulateAsync(
-      frame.uri,
-      [{ resize: { width: MODEL_INPUT_WIDTH, height: MODEL_INPUT_HEIGHT } }],
-      {
-        base64: true,
-        format: ImageManipulator.SaveFormat.PNG,
-      },
-    );
-
-    return resized.base64 ?? null;
-  }
-
-  return null;
-}
-
-function normalizePngBase64(base64: string) {
-  const decodedPng = PNG.sync.read(decodeBase64(base64));
-
-  if (
-    decodedPng.width !== MODEL_INPUT_WIDTH ||
-    decodedPng.height !== MODEL_INPUT_HEIGHT
-  ) {
+  if (output.length < expectedLength) {
     throw new Error(
-      `Unexpected frame size: ${decodedPng.width}x${decodedPng.height}`,
+      `Unexpected YOLO output length: ${output.length}. Expected at least ${expectedLength}.`,
     );
   }
 
-  return normalizeRawPixels(decodedPng.data, 4, inputBuffer);
-}
+  const firstAnchorInAnchorsFirst = [
+    readTensorValue(output, "anchors-first", 0, 0),
+    readTensorValue(output, "anchors-first", 0, 1),
+    readTensorValue(output, "anchors-first", 0, 2),
+    readTensorValue(output, "anchors-first", 0, 3),
+    readTensorValue(output, "anchors-first", 0, 4),
+    readTensorValue(output, "anchors-first", 0, 5),
+    readTensorValue(output, "anchors-first", 0, 6),
+  ];
+  const firstAnchorInAttributesFirst = [
+    readTensorValue(output, "attributes-first", 0, 0),
+    readTensorValue(output, "attributes-first", 0, 1),
+    readTensorValue(output, "attributes-first", 0, 2),
+    readTensorValue(output, "attributes-first", 0, 3),
+    readTensorValue(output, "attributes-first", 0, 4),
+    readTensorValue(output, "attributes-first", 0, 5),
+    readTensorValue(output, "attributes-first", 0, 6),
+  ];
 
-export async function preprocessImage(frame: DrowsinessFrame) {
-  // Convert camera input into the model contract: float32 NHWC, 640x640 RGB, [0, 1].
-  if (frame instanceof Uint8Array) {
-    if (frame.length === RAW_RGB_SIZE) {
-      return normalizeRawPixels(frame, 3, inputBuffer);
-    }
+  const anchorsFirstLooksPlausible =
+    firstAnchorInAnchorsFirst[2] >= 0 &&
+    firstAnchorInAnchorsFirst[3] >= 0 &&
+    Math.abs(firstAnchorInAnchorsFirst[4]) < 50 &&
+    Math.abs(firstAnchorInAnchorsFirst[5]) < 50 &&
+    Math.abs(firstAnchorInAnchorsFirst[6]) < 50;
 
-    if (frame.length === RAW_RGBA_SIZE) {
-      return normalizeRawPixels(frame, 4, inputBuffer);
-    }
+  const attributesFirstLooksPlausible =
+    firstAnchorInAttributesFirst[2] >= 0 &&
+    firstAnchorInAttributesFirst[3] >= 0 &&
+    Math.abs(firstAnchorInAttributesFirst[4]) < 50 &&
+    Math.abs(firstAnchorInAttributesFirst[5]) < 50 &&
+    Math.abs(firstAnchorInAttributesFirst[6]) < 50;
 
-    throw new Error(
-      `Unsupported raw frame length: ${frame.length}. Expected RGB ${RAW_RGB_SIZE} or RGBA ${RAW_RGBA_SIZE}.`,
-    );
+  console.log("[DrowsinessPipeline] First anchor:", firstAnchorInAnchorsFirst);
+
+  if (anchorsFirstLooksPlausible) {
+    return "anchors-first";
   }
 
-  const base64 = await getFrameBase64(frame);
-  if (!base64) {
-    throw new Error("Camera frame did not include image data.");
+  if (attributesFirstLooksPlausible) {
+    return "attributes-first";
   }
 
-  return normalizePngBase64(base64);
+  return "anchors-first";
 }
 
-export async function runInference(model: TfliteModel, input: Float32Array) {
-  // react-native-fast-tflite accepts typed arrays directly.
-  return model.run([input]);
-}
-
-function asNumberArray(output: unknown): ArrayLike<number | bigint> {
-  if (output && typeof output === "object" && "length" in output) {
-    return output as ArrayLike<number | bigint>;
-  }
-
-  throw new Error("YOLO output tensor is missing or not array-like.");
-}
-
-const getIntersectionOverUnion = (left: YoloDetection, right: YoloDetection) => {
-  "worklet";
-
+function getIntersectionOverUnion(left: YoloDetection, right: YoloDetection) {
   const x1 = Math.max(left.left, right.left);
   const y1 = Math.max(left.top, right.top);
   const x2 = Math.min(left.right, right.right);
@@ -207,8 +201,7 @@ const getIntersectionOverUnion = (left: YoloDetection, right: YoloDetection) => 
   }
 
   const leftArea = Math.max(0, left.right - left.left) * Math.max(0, left.bottom - left.top);
-  const rightArea =
-    Math.max(0, right.right - right.left) * Math.max(0, right.bottom - right.top);
+  const rightArea = Math.max(0, right.right - right.left) * Math.max(0, right.bottom - right.top);
   const unionArea = leftArea + rightArea - intersectionArea;
 
   if (unionArea <= 0) {
@@ -216,28 +209,177 @@ const getIntersectionOverUnion = (left: YoloDetection, right: YoloDetection) => 
   }
 
   return intersectionArea / unionArea;
-};
+}
 
-const applyNms = (detections: YoloDetection[], iouThreshold: number) => {
-  "worklet";
+function compareDetections(left: YoloDetection, right: YoloDetection) {
+  if (right.score !== left.score) {
+    return right.score - left.score;
+  }
 
-  const sorted = [...detections].sort((left, right) => {
-    const scoreDelta = right.score - left.score;
-    if (scoreDelta !== 0) {
-      return scoreDelta;
+  if (right.objectness !== left.objectness) {
+    return right.objectness - left.objectness;
+  }
+
+  return left.index - right.index;
+}
+
+const sigmoid = (x: number): number => {
+  // The exported YOLO TFLite head is producing raw logits, so we activate
+  // objectness and class channels here before computing final confidence.
+  if (x >= 0) {
+    const z = Math.exp(-x);
+    return 1 / (1 + z);
+  }
+
+  const z = Math.exp(x);
+  return z / (1 + z);
+}
+
+function logTensorDiagnostics(
+  output: RawTensorLike,
+  layout: TensorLayout,
+  timestampMs: number,
+) {
+  if (timestampMs - pipelineState.lastDebugLogAt < DEBUG_PIPELINE_LOG_INTERVAL_MS) {
+    return;
+  }
+
+  pipelineState.lastDebugLogAt = timestampMs;
+
+  let objectnessLogitMin = Number.POSITIVE_INFINITY;
+  let objectnessLogitMax = Number.NEGATIVE_INFINITY;
+  let objectnessActivatedMin = Number.POSITIVE_INFINITY;
+  let objectnessActivatedMax = Number.NEGATIVE_INFINITY;
+  let objectnessActivatedSum = 0;
+  let highObjectnessCount = 0;
+
+  for (let index = 0; index < MODEL_DETECTION_COUNT; index += 1) {
+    const objectnessLogit = readTensorValue(output, layout, index, 4);
+    const objectness = sigmoid(objectnessLogit);
+    objectnessLogitMin = Math.min(objectnessLogitMin, objectnessLogit);
+    objectnessLogitMax = Math.max(objectnessLogitMax, objectnessLogit);
+    objectnessActivatedMin = Math.min(objectnessActivatedMin, objectness);
+    objectnessActivatedMax = Math.max(objectnessActivatedMax, objectness);
+    objectnessActivatedSum += objectness;
+
+    if (objectness >= OBJECTNESS_THRESHOLD) {
+      highObjectnessCount += 1;
+    }
+  }
+
+  const objectnessAverage =
+    MODEL_DETECTION_COUNT > 0 ? objectnessActivatedSum / MODEL_DETECTION_COUNT : 0;
+  const class0Logit0 = readTensorValue(output, layout, 0, 5);
+  const class1Logit0 = readTensorValue(output, layout, 0, 6);
+
+  console.log("[DrowsinessPipeline] tensor diagnostics", {
+    classLogitsBeforeSigmoid: [
+      Number(class0Logit0.toFixed(4)),
+      Number(class1Logit0.toFixed(4)),
+    ],
+    expectedShape: [1, MODEL_OUTPUT_ATTRIBUTES, MODEL_DETECTION_COUNT],
+    expectedShapeAnchorsFirst: [1, MODEL_DETECTION_COUNT, MODEL_OUTPUT_ATTRIBUTES],
+    objectnessAverage: Number(objectnessAverage.toFixed(4)),
+    objectnessLogitMax: Number(objectnessLogitMax.toFixed(4)),
+    objectnessLogitMin: Number(objectnessLogitMin.toFixed(4)),
+    objectnessMaxAfterSigmoid: Number(objectnessActivatedMax.toFixed(4)),
+    objectnessMinAfterSigmoid: Number(objectnessActivatedMin.toFixed(4)),
+    objectnessThreshold: OBJECTNESS_THRESHOLD,
+    scoreThreshold: DEFAULT_SCORE_THRESHOLD,
+    tensorsLength: output.length,
+    valuesAboveObjectnessThreshold: highObjectnessCount,
+    yoloLayout: layout,
+  });
+
+  console.log("[DrowsinessPipeline] class logits before sigmoid", class0Logit0, class1Logit0);
+}
+
+export function decodeDetections(output: RawTensorLike, timestampMs = Date.now()) {
+  const layout = inferTensorLayout(output);
+  logTensorDiagnostics(output, layout, timestampMs);
+  const detections: YoloDetection[] = [];
+  let loggedDetections = 0;
+
+  for (let index = 0; index < MODEL_DETECTION_COUNT; index += 1) {
+    const x = readTensorValue(output, layout, index, 0);
+    const y = readTensorValue(output, layout, index, 1);
+    const width = readTensorValue(output, layout, index, 2);
+    const height = readTensorValue(output, layout, index, 3);
+    const objectnessLogit = readTensorValue(output, layout, index, 4);
+    const objectness = sigmoid(objectnessLogit);
+
+    if (width <= 0 || height <= 0 || objectness < OBJECTNESS_THRESHOLD) {
+      continue;
     }
 
-    return right.confidence - left.confidence;
-  });
+    let classId: DrowsinessClassId = 0;
+    let bestClassProb = 0;
+
+    for (let classIndex = 0; classIndex < MODEL_OUTPUT_ATTRIBUTES - 5; classIndex += 1) {
+      const candidateProbability = sigmoid(
+        readTensorValue(output, layout, index, classIndex + 5),
+      );
+      if (candidateProbability > bestClassProb) {
+        bestClassProb = candidateProbability;
+        classId = classIndex as DrowsinessClassId;
+      }
+    }
+
+    const score = objectness * bestClassProb;
+    const classScoreThreshold = CLASS_SCORE_THRESHOLDS[classId] ?? DEFAULT_SCORE_THRESHOLD;
+
+    if (score < classScoreThreshold) {
+      continue;
+    }
+
+    const left = clamp01((x - width / 2) / MODEL_INPUT_WIDTH);
+    const top = clamp01((y - height / 2) / MODEL_INPUT_HEIGHT);
+    const right = clamp01((x + width / 2) / MODEL_INPUT_WIDTH);
+    const bottom = clamp01((y + height / 2) / MODEL_INPUT_HEIGHT);
+
+    if (right <= left || bottom <= top) {
+      continue;
+    }
+
+    detections.push({
+      bottom,
+      classId,
+      classProbability: bestClassProb,
+      height,
+      index,
+      left,
+      objectness,
+      right,
+      score,
+      top,
+      width,
+      x,
+      y,
+    });
+
+    if (loggedDetections < DEBUG_DETECTION_LOG_LIMIT) {
+      loggedDetections += 1;
+      console.log("[DrowsinessPipeline] detection", {
+        anchor: index,
+        classId,
+        objectnessAfterSigmoid: Number(objectness.toFixed(4)),
+        score: Number(score.toFixed(4)),
+      });
+    }
+  }
+
+  return detections.sort(compareDetections);
+}
+
+export function applyNms(
+  detections: YoloDetection[],
+  iouThreshold = NMS_IOU_THRESHOLD,
+  maxDetections = MAX_DETECTIONS,
+) {
+  const sorted = [...detections].sort(compareDetections);
   const selected: YoloDetection[] = [];
 
-  while (sorted.length > 0) {
-    const candidate = sorted.shift();
-
-    if (!candidate) {
-      break;
-    }
-
+  for (const candidate of sorted) {
     const overlapsExisting = selected.some(
       (existing) =>
         existing.classId === candidate.classId &&
@@ -247,122 +389,153 @@ const applyNms = (detections: YoloDetection[], iouThreshold: number) => {
     if (!overlapsExisting) {
       selected.push(candidate);
     }
+
+    if (selected.length >= maxDetections) {
+      break;
+    }
   }
 
   return selected;
-};
+}
 
-export function parseYOLOOutput(rawOutput: ArrayLike<number | bigint>) {
-  "worklet";
-
-  // Decode YOLO output shaped as [1, 7, 8400], flattened attributes-first.
-  const expectedLength = MODEL_OUTPUT_ATTRIBUTES * MODEL_DETECTION_COUNT;
-  if (rawOutput.length < expectedLength) {
-    throw new Error(
-      `Unexpected YOLO output length: ${rawOutput.length}. Expected at least ${expectedLength}.`,
-    );
+function updatePersistence(rawFeatures: DrowsinessFeatures) {
+  pipelineState.eyeHistory.push(rawFeatures.eyeClosed);
+  if (pipelineState.eyeHistory.length > EYE_SMOOTHING_WINDOW) {
+    pipelineState.eyeHistory.shift();
   }
 
-  let hasEyeClosed = false;
-  let hasYawn = false;
-  const candidates: YoloDetection[] = [];
-
-  for (let index = 0; index < MODEL_DETECTION_COUNT; index += 1) {
-    const x = Number(rawOutput[index] ?? 0);
-    const y = Number(rawOutput[index + MODEL_DETECTION_COUNT] ?? 0);
-    const width = Number(rawOutput[index + 2 * MODEL_DETECTION_COUNT] ?? 0);
-    const height = Number(rawOutput[index + 3 * MODEL_DETECTION_COUNT] ?? 0);
-    const conf = Number(rawOutput[index + OBJECTNESS_OFFSET] ?? 0);
-    const class1 = Number(rawOutput[index + EYE_CLOSED_OFFSET] ?? 0);
-    const class2 = Number(rawOutput[index + YAWN_OFFSET] ?? 0);
-    const classId = class1 >= class2 ? 0 : 1;
-    const score = Math.max(class1, class2);
-
-    if (conf <= 0 || score < YOLO_SCORE_THRESHOLD || width <= 0 || height <= 0) {
-      continue;
-    }
-
-    const left = clamp01((x - width / 2) / MODEL_INPUT_WIDTH);
-    const top = clamp01((y - height / 2) / MODEL_INPUT_HEIGHT);
-    const right = clamp01((x + width / 2) / MODEL_INPUT_WIDTH);
-    const bottom = clamp01((y + height / 2) / MODEL_INPUT_HEIGHT);
-
-    candidates.push({
-      classId,
-      confidence: conf,
-      score,
-      x,
-      y,
-      width,
-      height,
-      left,
-      top,
-      right,
-      bottom,
-    });
-  }
-
-  const detections = applyNms(candidates, YOLO_NMS_THRESHOLD).slice(0, YOLO_MAX_DETECTIONS);
-  hasEyeClosed = detections.some((detection) => detection.classId === 0);
-  hasYawn = detections.some((detection) => detection.classId === 1);
+  const eyeClosedVotes = pipelineState.eyeHistory.filter(Boolean).length;
+  const eyeClosedStable =
+    pipelineState.eyeHistory.length >= EYE_SMOOTHING_WINDOW &&
+    eyeClosedVotes > EYE_SMOOTHING_WINDOW * EYE_CLOSED_STABLE_RATIO;
 
   return {
-    hasEyeClosed,
-    hasYawn,
-    detections,
+    eyeClosed: eyeClosedStable,
+    yawnDetected: rawFeatures.yawnDetected,
   };
 }
 
-function updateSlidingWindows({ hasEyeClosed, hasYawn }: YoloDetectionFlags) {
-  // Rolling PERCLOS/yawn windows avoid fixed-duration threshold hacks.
-  const nextEyeValue = hasEyeClosed ? 1 : 0;
-  const nextYawnValue = hasYawn ? 1 : 0;
+export function extractFeatures(detections: YoloDetection[]) {
+  const rawFeatures = {
+    eyeClosed: detections.some((detection) => detection.classId === 0),
+    yawnDetected: detections.some((detection) => detection.classId === 1),
+  };
 
-  eyeSum -= eyeWindow[windowIndex];
-  yawnSum -= yawnWindow[windowIndex];
+  return updatePersistence(rawFeatures);
+}
 
-  eyeWindow[windowIndex] = nextEyeValue;
-  yawnWindow[windowIndex] = nextYawnValue;
+function pushEyeFrame(isEyeClosed: boolean) {
+  const nextValue = isEyeClosed ? 1 : 0;
 
-  eyeSum += nextEyeValue;
-  yawnSum += nextYawnValue;
+  if (pipelineState.eyeClosedWindowCount < PERCLOS_WINDOW_FRAMES) {
+    pipelineState.eyeClosedWindowCount += 1;
+  } else {
+    pipelineState.eyeClosedWindowSum -=
+      pipelineState.eyeClosedWindow[pipelineState.eyeClosedWindowIndex];
+  }
 
-  windowIndex = (windowIndex + 1) % WINDOW_SIZE;
+  pipelineState.eyeClosedWindow[pipelineState.eyeClosedWindowIndex] = nextValue;
+  pipelineState.eyeClosedWindowSum += nextValue;
+  pipelineState.eyeClosedWindowIndex =
+    (pipelineState.eyeClosedWindowIndex + 1) % PERCLOS_WINDOW_FRAMES;
 
-  const perclos = eyeSum / WINDOW_SIZE;
-  const yawnRate = yawnSum / YAWN_WINDOW_SECONDS;
-  const yawnScore = Math.min(1, yawnRate / FPS);
-  const score = W_PERCLOS * perclos + W_YAWN * yawnScore;
+  return pipelineState.eyeClosedWindowCount > 0
+    ? pipelineState.eyeClosedWindowSum / pipelineState.eyeClosedWindowCount
+    : 0;
+}
+
+function updateYawnEvents(yawnDetected: boolean, timestampMs: number) {
+  if (yawnDetected && !pipelineState.yawnEventActive) {
+    pipelineState.yawnEventTimestamps.push(timestampMs);
+    pipelineState.yawnEventActive = true;
+  } else if (!yawnDetected) {
+    pipelineState.yawnEventActive = false;
+  }
+
+  const cutoff = timestampMs - YAWN_WINDOW_MS;
+  pipelineState.yawnEventTimestamps = pipelineState.yawnEventTimestamps.filter(
+    (eventTimestamp) => eventTimestamp >= cutoff,
+  );
+
+  return pipelineState.yawnEventTimestamps.length / (YAWN_WINDOW_MS / 60_000);
+}
+
+export function computeFatigue(
+  features: DrowsinessFeatures,
+  timestampMs = Date.now(),
+): FatigueMetrics {
+  const perclos = pushEyeFrame(features.eyeClosed);
+  const yawnRate = updateYawnEvents(features.yawnDetected, timestampMs);
+  const normalizedYawnScore = clamp01(yawnRate / 3);
+  const fatigueScoreRaw =
+    FATIGUE_WEIGHTS.perclos * perclos + FATIGUE_WEIGHTS.yawn * normalizedYawnScore;
+
+  pipelineState.smoothedFatigueScore =
+    pipelineState.smoothedFatigueScore === 0
+      ? fatigueScoreRaw
+      : pipelineState.smoothedFatigueScore * (1 - FATIGUE_SMOOTHING_ALPHA) +
+        fatigueScoreRaw * FATIGUE_SMOOTHING_ALPHA;
+
+  const fatigueScore = clamp01(pipelineState.smoothedFatigueScore);
 
   return {
-    isDrowsy: score > THRESHOLD,
+    fatigueScore,
+    fatigueScoreRaw,
+    isDrowsy: fatigueScore >= FATIGUE_ALERT_THRESHOLD,
     perclos,
     yawnRate,
-    score,
   };
+}
+
+export function processFrame(
+  output: RawTensorLike,
+  options?: {
+    timestampMs?: number;
+  },
+): ProcessFrameResult {
+  const timestampMs = options?.timestampMs ?? Date.now();
+  const decodedDetections = decodeDetections(output, timestampMs);
+  const topDetections = decodedDetections
+    .filter(
+      (detection) =>
+        detection.objectness >= OBJECTNESS_THRESHOLD && detection.score >= DEFAULT_SCORE_THRESHOLD,
+    )
+    .sort(compareDetections)
+    .slice(0, MAX_CANDIDATES_BEFORE_NMS);
+  const detections = applyNms(topDetections);
+  const features = extractFeatures(detections);
+  const fatigueMetrics = computeFatigue(features, timestampMs);
+  const debug = {
+    detectionCount: detections.length,
+    maxObjectness:
+      topDetections.length > 0 ? Math.max(...topDetections.map((detection) => detection.objectness)) : 0,
+    maxScore:
+      topDetections.length > 0 ? Math.max(...topDetections.map((detection) => detection.score)) : 0,
+    preNmsCount: topDetections.length,
+  };
+
+  return {
+    debug,
+    detections,
+    fatigueMetrics,
+    features,
+    topDetection: detections[0] ?? null,
+  };
+}
+
+export function getClassLabel(classId: DrowsinessClassId) {
+  return CLASS_LABELS[classId];
 }
 
 export function resetDrowsinessPipeline() {
-  eyeWindow.fill(0);
-  yawnWindow.fill(0);
-  windowIndex = 0;
-  eyeSum = 0;
-  yawnSum = 0;
-}
-
-export async function runDrowsinessPipeline(
-  frame: DrowsinessFrame,
-  model: TfliteModel,
-): Promise<DrowsinessPipelineResult> {
-  // Camera -> preprocess -> TFLite -> YOLO decode -> PERCLOS score.
-  const input = await preprocessImage(frame);
-  const rawOutputs = await runInference(model, input);
-  const rawOutput = asNumberArray(rawOutputs[0]);
-  const detections = parseYOLOOutput(rawOutput);
-  const windowResult = updateSlidingWindows(detections);
-
-  return {
-    ...windowResult,
-    ...detections,
-  };
+  pipelineState.eyeHistory = [];
+  pipelineState.lastDebugLogAt = 0;
+  pipelineState.eyeClosedWindow.fill(0);
+  pipelineState.eyeClosedWindowCount = 0;
+  pipelineState.eyeClosedWindowIndex = 0;
+  pipelineState.eyeClosedWindowSum = 0;
+  pipelineState.smoothedFatigueScore = 0;
+  pipelineState.streaks = { 0: 0, 1: 0 };
+  pipelineState.yawnEventActive = false;
+  pipelineState.yawnEventTimestamps = [];
 }

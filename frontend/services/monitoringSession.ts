@@ -12,8 +12,11 @@ export type TripSummary = {
 };
 
 export type MonitoringFrameResult = {
+  fatigueScore: number;
   hasEyeClosed: boolean;
   hasYawn: boolean;
+  perclos: number;
+  yawnRate: number;
 };
 
 type MonitoringSessionState = {
@@ -66,18 +69,9 @@ const GRIP_WEIGHT = 0.4;
 const ALERT_ON_THRESHOLD = 0.5;
 const ALERT_OFF_THRESHOLD = 0.35;
 const ALERT_COOLDOWN_MS = 6000;
-const YAWN_WINDOW_SIZE = 12;
-const INFERENCE_RATE_FPS = 1;
-
 const listeners = new Set<MonitoringSessionListener>();
 
 let lastAlertAt = 0;
-let totalFrames = 0;
-let closedEyeFrames = 0;
-let yawnWindowIndex = 0;
-let yawnWindowSum = 0;
-
-const yawnWindow = new Array<number>(YAWN_WINDOW_SIZE).fill(0);
 
 let monitoringSessionState: MonitoringSessionState = {
   alertActive: false,
@@ -236,12 +230,6 @@ const updateScore = (reasonHint?: string, recordSample = false) => {
 };
 
 const resetLiveState = () => {
-  yawnWindow.fill(0);
-  totalFrames = 0;
-  closedEyeFrames = 0;
-  yawnWindowIndex = 0;
-  yawnWindowSum = 0;
-
   monitoringSessionState = {
     ...monitoringSessionState,
     alertActive: false,
@@ -367,28 +355,13 @@ export const stopSession = async () => {
 };
 
 export const onFrame = (frame: MonitoringFrameResult) => {
-  totalFrames += 1;
-  if (frame.hasEyeClosed) {
-    closedEyeFrames += 1;
-  }
-
-  const nextYawnValue = frame.hasYawn ? 1 : 0;
-  yawnWindowSum -= yawnWindow[yawnWindowIndex];
-  yawnWindow[yawnWindowIndex] = nextYawnValue;
-  yawnWindowSum += nextYawnValue;
-  yawnWindowIndex = (yawnWindowIndex + 1) % YAWN_WINDOW_SIZE;
-
-  const eyeScore = totalFrames > 0 ? closedEyeFrames / totalFrames : 0;
-  const perclos = eyeScore;
-  const yawnRate = yawnWindowSum / (YAWN_WINDOW_SIZE / INFERENCE_RATE_FPS);
-
   monitoringSessionState = {
     ...monitoringSessionState,
-    eyeScore,
+    eyeScore: clamp01(frame.fatigueScore),
     lastFrameAt: new Date().toISOString(),
-    perclos,
+    perclos: clamp01(frame.perclos),
     yawning: frame.hasYawn,
-    yawnRate,
+    yawnRate: Math.max(0, frame.yawnRate),
   };
 
   updateScore(
