@@ -1,24 +1,17 @@
-import {
-  MODEL_INPUT_HEIGHT,
-  MODEL_INPUT_WIDTH,
-  parseYOLOOutput,
-  YoloDetection,
-} from "./drowsiness-pipeline";
+export const MODEL_INPUT_WIDTH = 145;
+export const MODEL_INPUT_HEIGHT = 145;
+export const MODEL_INPUT_CHANNELS = 3;
+export const MODEL_LABELS = ["yawn", "no_yawn", "Closed", "Open"] as const;
+export const MODEL_OUTPUT_SIZE = MODEL_LABELS.length;
 
-export const MODEL_ASSET = require("../assets/models/drowsiness_model.tflite");
-export { MODEL_INPUT_HEIGHT, MODEL_INPUT_WIDTH };
-
-export const MODEL_LABELS = ["eyeclosed", "yawn"] as const;
-
-export type DrowsinessDetection = YoloDetection & {
-  label: (typeof MODEL_LABELS)[number];
-};
+export type DrowsinessLabel = (typeof MODEL_LABELS)[number];
 
 export type DrowsinessFrameResult = {
-  detections: DrowsinessDetection[];
+  confidence: number;
   eyeClosed: boolean;
   isDrowsy: boolean;
-  topDetection: DrowsinessDetection | null;
+  label: DrowsinessLabel;
+  probabilities: readonly number[];
   yawning: boolean;
 };
 
@@ -28,34 +21,56 @@ function isNumericTensor(value: unknown): value is ArrayLike<number | bigint> {
   return typeof value === "object" && value !== null && "length" in value;
 }
 
-export function parseYoloDetections(outputs: unknown[]): DrowsinessFrameResult {
+function readProbability(tensor: ArrayLike<number | bigint>, index: number) {
+  "worklet";
+
+  return Number(tensor[index] ?? 0);
+}
+
+export function parseClassifierOutput(outputs: unknown[]): DrowsinessFrameResult {
   "worklet";
 
   const firstTensor = outputs[0];
 
-  if (!isNumericTensor(firstTensor)) {
+  if (!isNumericTensor(firstTensor) || firstTensor.length < MODEL_OUTPUT_SIZE) {
     return {
-      detections: [],
+      confidence: 0,
       eyeClosed: false,
       isDrowsy: false,
-      topDetection: null,
+      label: "Open",
+      probabilities: [0, 0, 0, 0],
       yawning: false,
     };
   }
 
-  const parsed = parseYOLOOutput(firstTensor);
-  const detections = parsed.detections
-    .map((detection) => ({
-      ...detection,
-      label: MODEL_LABELS[detection.classId],
-    }))
-    .sort((left, right) => right.score - left.score || right.confidence - left.confidence);
+  let bestIndex = 0;
+  let bestProbability = readProbability(firstTensor, 0);
+  const probabilities = [
+    bestProbability,
+    readProbability(firstTensor, 1),
+    readProbability(firstTensor, 2),
+    readProbability(firstTensor, 3),
+  ];
+
+  for (let index = 1; index < MODEL_OUTPUT_SIZE; index += 1) {
+    const probability = probabilities[index];
+
+    if (probability > bestProbability) {
+      bestIndex = index;
+      bestProbability = probability;
+    }
+  }
+
+  const label = MODEL_LABELS[bestIndex];
+  const eyeClosed = label === "Closed";
+  const yawning = label === "yawn";
 
   return {
-    detections,
-    eyeClosed: parsed.hasEyeClosed,
-    isDrowsy: parsed.hasEyeClosed || parsed.hasYawn,
-    topDetection: detections[0] ?? null,
-    yawning: parsed.hasYawn,
+    confidence: bestProbability,
+    eyeClosed,
+    isDrowsy: eyeClosed || yawning,
+    label,
+    probabilities,
+    yawning,
   };
 }
