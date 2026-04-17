@@ -1,5 +1,11 @@
 import AsyncStorage from "@react-native-async-storage/async-storage";
 
+import {
+  clamp01,
+  computeFusionScore,
+  DriverStatus,
+  smoothScore,
+} from "../lib/drowsiness-scoring";
 import { BleTelemetry } from "./bleService";
 
 export type TripSummary = {
@@ -12,14 +18,16 @@ export type TripSummary = {
 };
 
 export type MonitoringFrameResult = {
-  hasEyeClosed: boolean;
-  hasYawn: boolean;
+  eyeClosed: boolean;
+  yawning: boolean;
 };
 
 type MonitoringSessionState = {
   alertActive: boolean;
   alertToken: number;
+  cameraScore: number;
   cameraEnabled: boolean;
+  driverStatus: DriverStatus;
   drowsyEvents: number;
   eyeScore: number;
   gripScore: number;
@@ -36,7 +44,7 @@ type MonitoringSessionState = {
   tripStartedAt: string | null;
   weightedScore: number;
   yawning: boolean;
-  yawnRate: number;
+  yawnScore: number;
 };
 
 type PersistedMonitoringSession = Pick<
@@ -61,28 +69,18 @@ type StoredTripSummary = Partial<TripSummary> & {
 
 const STORAGE_KEY = "monitoring-session-v1";
 const MAX_HISTORY_ITEMS = 10;
-const EYE_WEIGHT = 0.6;
-const GRIP_WEIGHT = 0.4;
-const ALERT_ON_THRESHOLD = 0.5;
-const ALERT_OFF_THRESHOLD = 0.35;
-const ALERT_COOLDOWN_MS = 6000;
-const YAWN_WINDOW_SIZE = 12;
-const INFERENCE_RATE_FPS = 1;
+const ALERT_COOLDOWN_MS = 4000;
 
 const listeners = new Set<MonitoringSessionListener>();
 
 let lastAlertAt = 0;
-let totalFrames = 0;
-let closedEyeFrames = 0;
-let yawnWindowIndex = 0;
-let yawnWindowSum = 0;
-
-const yawnWindow = new Array<number>(YAWN_WINDOW_SIZE).fill(0);
 
 let monitoringSessionState: MonitoringSessionState = {
   alertActive: false,
   alertToken: 0,
+  cameraScore: 0,
   cameraEnabled: false,
+  driverStatus: "ACTIVE",
   drowsyEvents: 0,
   eyeScore: 0,
   gripScore: 0,
@@ -99,13 +97,10 @@ let monitoringSessionState: MonitoringSessionState = {
   tripStartedAt: null,
   weightedScore: 0,
   yawning: false,
-  yawnRate: 0,
+  yawnScore: 0,
 };
 
-const clamp01 = (value: number) => Math.min(1, Math.max(0, value));
-
-export const computeScore = (eyeScore: number, gripScore: number) =>
-  EYE_WEIGHT * clamp01(eyeScore) + GRIP_WEIGHT * clamp01(gripScore);
+export const computeScore = computeFusionScore;
 
 const emitChange = () => {
   listeners.forEach((listener) => listener());
@@ -191,28 +186,25 @@ const persistMonitoringSession = async () => {
 };
 
 const updateScore = (reasonHint?: string, recordSample = false) => {
-  const weightedScore = computeScore(
-    monitoringSessionState.eyeScore,
-    monitoringSessionState.gripScore,
-  );
+  const previousStatus = monitoringSessionState.driverStatus;
+  const scoreResult = computeFusionScore({
+    eyeScore: monitoringSessionState.eyeScore,
+    gripScore: monitoringSessionState.gripScore,
+    yawnScore: monitoringSessionState.yawnScore,
+  });
+  const weightedScore = scoreResult.finalScore;
   const tripActive = Boolean(monitoringSessionState.tripStartedAt);
   const now = Date.now();
-  let alertActive = monitoringSessionState.alertActive;
   let alertToken = monitoringSessionState.alertToken;
   let drowsyEvents = monitoringSessionState.drowsyEvents;
   let lastAlertReason = monitoringSessionState.lastAlertReason;
 
-  if (weightedScore <= ALERT_OFF_THRESHOLD) {
-    alertActive = false;
-  }
-
   if (
     tripActive &&
-    !alertActive &&
-    weightedScore >= ALERT_ON_THRESHOLD &&
+    previousStatus !== "DROWSY" &&
+    scoreResult.status === "DROWSY" &&
     now - lastAlertAt > ALERT_COOLDOWN_MS
   ) {
-    alertActive = true;
     alertToken += 1;
     drowsyEvents += 1;
     lastAlertAt = now;
@@ -221,8 +213,10 @@ const updateScore = (reasonHint?: string, recordSample = false) => {
 
   monitoringSessionState = {
     ...monitoringSessionState,
-    alertActive,
+    alertActive: scoreResult.status === "DROWSY",
     alertToken,
+    cameraScore: scoreResult.cameraScore,
+    driverStatus: scoreResult.status,
     drowsyEvents,
     lastAlertReason,
     weightedScore,
@@ -236,15 +230,11 @@ const updateScore = (reasonHint?: string, recordSample = false) => {
 };
 
 const resetLiveState = () => {
-  yawnWindow.fill(0);
-  totalFrames = 0;
-  closedEyeFrames = 0;
-  yawnWindowIndex = 0;
-  yawnWindowSum = 0;
-
   monitoringSessionState = {
     ...monitoringSessionState,
     alertActive: false,
+    cameraScore: 0,
+    driverStatus: "ACTIVE",
     eyeScore: 0,
     gripScore: 0,
     gripTelemetry: null,
@@ -253,7 +243,7 @@ const resetLiveState = () => {
     perclos: 0,
     weightedScore: 0,
     yawning: false,
-    yawnRate: 0,
+    yawnScore: 0,
   };
 };
 
@@ -320,7 +310,9 @@ export const startSession = () => {
   monitoringSessionState = {
     ...monitoringSessionState,
     alertActive: false,
+    cameraScore: 0,
     cameraEnabled: true,
+    driverStatus: "ACTIVE",
     drowsyEvents: 0,
     eyeScore: 0,
     gripScore: 0,
@@ -332,7 +324,7 @@ export const startSession = () => {
     tripScoreTotal: 0,
     weightedScore: 0,
     yawning: false,
-    yawnRate: 0,
+    yawnScore: 0,
   };
 
   emitChange();
@@ -367,34 +359,28 @@ export const stopSession = async () => {
 };
 
 export const onFrame = (frame: MonitoringFrameResult) => {
-  totalFrames += 1;
-  if (frame.hasEyeClosed) {
-    closedEyeFrames += 1;
-  }
-
-  const nextYawnValue = frame.hasYawn ? 1 : 0;
-  yawnWindowSum -= yawnWindow[yawnWindowIndex];
-  yawnWindow[yawnWindowIndex] = nextYawnValue;
-  yawnWindowSum += nextYawnValue;
-  yawnWindowIndex = (yawnWindowIndex + 1) % YAWN_WINDOW_SIZE;
-
-  const eyeScore = totalFrames > 0 ? closedEyeFrames / totalFrames : 0;
-  const perclos = eyeScore;
-  const yawnRate = yawnWindowSum / (YAWN_WINDOW_SIZE / INFERENCE_RATE_FPS);
+  const eyeScore = smoothScore(
+    monitoringSessionState.eyeScore,
+    frame.eyeClosed ? 1 : 0,
+  );
+  const yawnScore = smoothScore(
+    monitoringSessionState.yawnScore,
+    frame.yawning ? 1 : 0,
+  );
 
   monitoringSessionState = {
     ...monitoringSessionState,
     eyeScore,
     lastFrameAt: new Date().toISOString(),
-    perclos,
-    yawning: frame.hasYawn,
-    yawnRate,
+    perclos: eyeScore,
+    yawning: frame.yawning,
+    yawnScore,
   };
 
   updateScore(
-    frame.hasYawn
+    frame.yawning
       ? "Yawning detected"
-      : frame.hasEyeClosed
+      : frame.eyeClosed
         ? "Eye closure detected"
         : undefined,
     true,
@@ -403,9 +389,10 @@ export const onFrame = (frame: MonitoringFrameResult) => {
 };
 
 export const onGripData = (telemetry: BleTelemetry) => {
-  const gripScore = telemetry.handOn
+  const rawGripScore = telemetry.handOn
     ? Math.max(telemetry.isDrowsy ? 1 : 0, clamp01(telemetry.fatigueScore / 100))
     : 0;
+  const gripScore = smoothScore(monitoringSessionState.gripScore, rawGripScore);
 
   monitoringSessionState = {
     ...monitoringSessionState,
