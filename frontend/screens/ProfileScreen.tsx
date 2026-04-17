@@ -228,6 +228,9 @@ export function ProfileScreen() {
               value={profile?.emergencyContact ?? "Not set"}
               valueTone="warning"
             />
+            <Text style={styles.helpText}>
+              Monitoring alerts will use this emergency number for the in-app call flow.
+            </Text>
           </View>
         )}
       </AppCard>
@@ -277,6 +280,11 @@ const styles = StyleSheet.create({
   },
   stack: {
     gap: 14,
+  },
+  helpText: {
+    color: "#cbd5e1",
+    fontSize: 13,
+    lineHeight: 18,
   },
   actionStack: {
     gap: 12,
