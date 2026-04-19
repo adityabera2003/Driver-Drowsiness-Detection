@@ -6,7 +6,6 @@ import {
   DriverStatus,
   smoothScore,
 } from "../lib/drowsiness-scoring";
-import { VisionModelName } from "../lib/dynamicFusion";
 import { BleTelemetry } from "./bleService";
 
 export type TripSummary = {
@@ -19,13 +18,8 @@ export type TripSummary = {
 };
 
 export type MonitoringFrameResult = {
-  activeModels: VisionModelName[];
-  cameraScore: number;
   eyeClosed: boolean;
-  eyeScore: number;
-  fallbackScore: number;
   yawning: boolean;
-  yawnScore: number;
 };
 
 type MonitoringSessionState = {
@@ -33,11 +27,9 @@ type MonitoringSessionState = {
   alertToken: number;
   cameraScore: number;
   cameraEnabled: boolean;
-  activeModels: VisionModelName[];
   driverStatus: DriverStatus;
   drowsyEvents: number;
   eyeScore: number;
-  fallbackScore: number;
   gripScore: number;
   gripTelemetry: BleTelemetry | null;
   hydrated: boolean;
@@ -86,13 +78,11 @@ let lastAlertAt = 0;
 let monitoringSessionState: MonitoringSessionState = {
   alertActive: false,
   alertToken: 0,
-  activeModels: [],
   cameraScore: 0,
   cameraEnabled: false,
   driverStatus: "ACTIVE",
   drowsyEvents: 0,
   eyeScore: 0,
-  fallbackScore: 0,
   gripScore: 0,
   gripTelemetry: null,
   hydrated: false,
@@ -198,9 +188,7 @@ const persistMonitoringSession = async () => {
 const updateScore = (reasonHint?: string, recordSample = false) => {
   const previousStatus = monitoringSessionState.driverStatus;
   const scoreResult = computeFusionScore({
-    cameraScore: monitoringSessionState.cameraScore,
     eyeScore: monitoringSessionState.eyeScore,
-    fallbackScore: monitoringSessionState.fallbackScore,
     gripScore: monitoringSessionState.gripScore,
     yawnScore: monitoringSessionState.yawnScore,
   });
@@ -244,12 +232,10 @@ const updateScore = (reasonHint?: string, recordSample = false) => {
 const resetLiveState = () => {
   monitoringSessionState = {
     ...monitoringSessionState,
-    activeModels: [],
     alertActive: false,
     cameraScore: 0,
     driverStatus: "ACTIVE",
     eyeScore: 0,
-    fallbackScore: 0,
     gripScore: 0,
     gripTelemetry: null,
     lastAlertReason: null,
@@ -323,7 +309,6 @@ export const startSession = () => {
   lastAlertAt = 0;
   monitoringSessionState = {
     ...monitoringSessionState,
-    activeModels: [],
     alertActive: false,
     cameraScore: 0,
     cameraEnabled: true,
@@ -376,27 +361,16 @@ export const stopSession = async () => {
 export const onFrame = (frame: MonitoringFrameResult) => {
   const eyeScore = smoothScore(
     monitoringSessionState.eyeScore,
-    clamp01(frame.eyeScore),
+    frame.eyeClosed ? 1 : 0,
   );
   const yawnScore = smoothScore(
     monitoringSessionState.yawnScore,
-    clamp01(frame.yawnScore),
-  );
-  const fallbackScore = smoothScore(
-    monitoringSessionState.fallbackScore,
-    clamp01(frame.fallbackScore),
-  );
-  const cameraScore = smoothScore(
-    monitoringSessionState.cameraScore,
-    clamp01(frame.cameraScore),
+    frame.yawning ? 1 : 0,
   );
 
   monitoringSessionState = {
     ...monitoringSessionState,
-    activeModels: frame.activeModels,
-    cameraScore,
     eyeScore,
-    fallbackScore,
     lastFrameAt: new Date().toISOString(),
     perclos: eyeScore,
     yawning: frame.yawning,
@@ -408,8 +382,6 @@ export const onFrame = (frame: MonitoringFrameResult) => {
       ? "Yawning detected"
       : frame.eyeClosed
         ? "Eye closure detected"
-        : frame.fallbackScore >= 0.6
-          ? "Fallback classifier detected drowsiness"
         : undefined,
     true,
   );

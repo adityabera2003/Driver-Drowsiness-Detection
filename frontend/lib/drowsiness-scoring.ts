@@ -1,20 +1,21 @@
 export type DriverStatus = "ACTIVE" | "DROWSY";
 
 export type FusionScoreInput = {
-  cameraScore: number;
   eyeScore: number;
-  fallbackScore: number;
   gripScore: number;
   yawnScore: number;
 };
 
 export type FusionScoreResult = FusionScoreInput & {
+  cameraScore: number;
   finalScore: number;
   status: DriverStatus;
 };
 
 const SMOOTHING_PREVIOUS_WEIGHT = 0.8;
 const SMOOTHING_CURRENT_WEIGHT = 0.2;
+const EYE_CAMERA_WEIGHT = 0.7;
+const YAWN_CAMERA_WEIGHT = 0.3;
 const CAMERA_FUSION_WEIGHT = 0.6;
 const GRIP_FUSION_WEIGHT = 0.4;
 const DROWSY_THRESHOLD = 0.5;
@@ -26,19 +27,18 @@ export const smoothScore = (previousScore: number, currentScore: number) =>
   SMOOTHING_CURRENT_WEIGHT * clamp01(currentScore);
 
 export function computeFusionScore({
-  cameraScore,
   eyeScore,
-  fallbackScore,
   gripScore,
   yawnScore,
 }: FusionScoreInput): FusionScoreResult {
-  const normalizedCameraScore = clamp01(cameraScore);
   const normalizedEyeScore = clamp01(eyeScore);
-  const normalizedFallbackScore = clamp01(fallbackScore);
   const normalizedYawnScore = clamp01(yawnScore);
   const normalizedGripScore = clamp01(gripScore);
+  const cameraScore =
+    EYE_CAMERA_WEIGHT * normalizedEyeScore +
+    YAWN_CAMERA_WEIGHT * normalizedYawnScore;
   let finalScore =
-    CAMERA_FUSION_WEIGHT * normalizedCameraScore +
+    CAMERA_FUSION_WEIGHT * cameraScore +
     GRIP_FUSION_WEIGHT * normalizedGripScore;
 
   if (normalizedEyeScore > 0.7) {
@@ -49,16 +49,11 @@ export function computeFusionScore({
     finalScore += 0.1;
   }
 
-  if (normalizedFallbackScore > 0.8) {
-    finalScore += 0.05;
-  }
-
   finalScore = clamp01(finalScore);
 
   return {
-    cameraScore: normalizedCameraScore,
+    cameraScore,
     eyeScore: normalizedEyeScore,
-    fallbackScore: normalizedFallbackScore,
     finalScore,
     gripScore: normalizedGripScore,
     status: finalScore > DROWSY_THRESHOLD ? "DROWSY" : "ACTIVE",
