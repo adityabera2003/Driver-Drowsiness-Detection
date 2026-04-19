@@ -8,7 +8,6 @@ import React, {
 } from "react";
 import {
   ActivityIndicator,
-  Alert,
   Pressable,
   StyleSheet,
   Text,
@@ -18,29 +17,23 @@ import {
 import { Href, useRouter } from "expo-router";
 import {
   Camera,
-  runAsync,
   useCameraFormat,
   useCameraDevice,
   useCameraPermission,
   useFrameProcessor,
 } from "react-native-vision-camera";
-import {
-  useFaceDetector,
-  type FrameFaceDetectionOptions,
-} from "react-native-vision-camera-face-detector";
 import { Worklets, useSharedValue } from "react-native-worklets-core";
 import { useResizePlugin } from "vision-camera-resize-plugin";
 import { useIsFocused } from "@react-navigation/native";
 
 import { loadModel } from "../ai/loadModel";
 import { AppScreen } from "../components/AppScreen";
-import { useBLE } from "../hooks/useBLE";
-import { VisionModelName } from "../lib/dynamicFusion";
 import {
-  MonitoringModels,
-  runVisionInferencePipeline,
-  VisionInferenceSnapshot,
-} from "../lib/inference";
+  DrowsinessFrameResult,
+  parseClassifierOutput,
+} from "../lib/drowsiness-model";
+import { preprocessCameraFrame } from "../lib/drowsiness-preprocessing";
+import { useBLE } from "../hooks/useBLE";
 import {
   getFocusScore,
   getMonitoringSessionState,
@@ -51,52 +44,26 @@ import {
   stopSession,
   subscribeToMonitoringSession,
 } from "../services/monitoringSession";
-import {
-  launchEmergencyCall,
-  playEmergencyAlarm,
-  stopEmergencyAlarm,
-  unloadEmergencyAlarm,
-} from "../services/emergencyResponse";
 
 type LoadedModel = Awaited<ReturnType<typeof loadModel>>;
-type DetectionSnapshot = VisionInferenceSnapshot;
+type DetectionSnapshot = DrowsinessFrameResult & {
+  inferenceAt: number;
+};
 
 const CAMERA_PREVIEW_FPS = 30;
 const MAX_INFERENCE_RATE_FPS = 2;
 const INFERENCE_INTERVAL_MS = 1000 / MAX_INFERENCE_RATE_FPS;
 const FRAME_PROCESSOR_ERROR_COOLDOWN_MS = 5000;
 const EMPTY_DETECTION_SNAPSHOT: DetectionSnapshot = {
-  activeModels: [],
   confidence: 0,
   eyeClosed: false,
-  eyeScore: 0,
-  faceDetected: false,
-  fallbackScore: 0,
-  failureReasons: {},
-  finalScore: 0,
   inferenceAt: 0,
-  label: "No active models",
+  isDrowsy: false,
+  label: "Open",
   probabilities: [0, 0, 0, 0],
   yawning: false,
-  yawnScore: 0,
 };
 const homeRoute = "/(tabs)/home" as Href;
-
-const INITIAL_MONITORING_MODELS: MonitoringModels = {
-  eyeModel: null,
-  fallbackModel: null,
-  mouthModel: null,
-};
-const FACE_DETECTION_OPTIONS: FrameFaceDetectionOptions = {
-  autoMode: false,
-  cameraFacing: "front",
-  classificationMode: "all",
-  contourMode: "none",
-  landmarkMode: "all",
-  minFaceSize: 0.15,
-  performanceMode: "fast",
-  trackingEnabled: true,
-};
 
 function getBleStateColor(state: string) {
   if (state === "DROWSY") {
@@ -182,14 +149,6 @@ function formatInferenceLag(inferenceAt: number) {
   return `${elapsedSeconds.toFixed(1)}s`;
 }
 
-function formatActiveModels(activeModels: VisionModelName[]) {
-  if (activeModels.length === 0) {
-    return "None";
-  }
-
-  return activeModels.join(", ");
-}
-
 export function MonitoringScreen() {
   const router = useRouter();
   const isFocused = useIsFocused();
@@ -199,15 +158,13 @@ export function MonitoringScreen() {
   const { resize } = useResizePlugin();
   const modelLoadingRef = useRef(false);
   const lastFrameProcessorErrorAtRef = useRef(0);
-  const emergencyCallAttemptedRef = useRef(false);
   const lastInferenceAt = useSharedValue(0);
   const cachedDetection = useSharedValue<DetectionSnapshot>(EMPTY_DETECTION_SNAPSHOT);
-  const [models, setModels] = useState<MonitoringModels>(INITIAL_MONITORING_MODELS);
+  const [model, setModel] = useState<LoadedModel | null>(null);
   const [modelError, setModelError] = useState<string | null>(null);
   const [endingTrip, setEndingTrip] = useState(false);
   const [detectionSnapshot, setDetectionSnapshot] =
     useState<DetectionSnapshot>(EMPTY_DETECTION_SNAPSHOT);
-  const { detectFaces, stopListeners } = useFaceDetector(FACE_DETECTION_OPTIONS);
 
   const session = useSyncExternalStore(
     subscribeToMonitoringSession,
@@ -217,7 +174,7 @@ export function MonitoringScreen() {
   const { connect, connectionStatus, data, disconnect, error, isConnected, stateTone } =
     useBLE();
 
-  const modelReady = Boolean(models.fallbackModel);
+  const modelReady = Boolean(model);
   const cameraPreviewReady =
     isFocused &&
     session.cameraEnabled &&
@@ -242,7 +199,6 @@ export function MonitoringScreen() {
   );
   const eyeStatus = getEyeStatus(detectionSnapshot);
   const detectionAge = formatInferenceLag(detectionSnapshot.inferenceAt);
-  const activeModelSummary = formatActiveModels(detectionSnapshot.activeModels);
 
   const handleFrameResult = useCallback((result: DetectionSnapshot) => {
     setModelError((current) =>
@@ -250,13 +206,8 @@ export function MonitoringScreen() {
     );
     setDetectionSnapshot(result);
     onFrame({
-      activeModels: result.activeModels,
-      cameraScore: result.finalScore,
       eyeClosed: result.eyeClosed,
-      eyeScore: result.eyeScore,
-      fallbackScore: result.fallbackScore,
       yawning: result.yawning,
-      yawnScore: result.yawnScore,
     });
   }, []);
 
@@ -284,7 +235,7 @@ export function MonitoringScreen() {
     (frame) => {
       "worklet";
 
-      if (!models.fallbackModel) {
+      if (!model) {
         return;
       }
 
@@ -300,19 +251,16 @@ export function MonitoringScreen() {
       lastInferenceAt.value = now;
 
       try {
-        runAsync(frame, () => {
-          "worklet";
+        const input = preprocessCameraFrame(frame, resize);
+        const outputs = model.runSync([input]);
+        const parsed = parseClassifierOutput(outputs);
+        const snapshot = {
+          ...parsed,
+          inferenceAt: Date.now(),
+        };
 
-          try {
-            const snapshot = runVisionInferencePipeline(frame, models, detectFaces, resize);
-            cachedDetection.value = snapshot;
-            reportFrameResult(snapshot);
-          } catch (error) {
-            const message =
-              error instanceof Error ? error.message : "Unknown frame processing error";
-            reportFrameProcessorError(message);
-          }
-        });
+        cachedDetection.value = snapshot;
+        reportFrameResult(snapshot);
       } catch (error) {
         const message =
           error instanceof Error ? error.message : "Unknown frame processing error";
@@ -321,20 +269,13 @@ export function MonitoringScreen() {
     },
     [
       cachedDetection,
-      detectFaces,
       lastInferenceAt,
-      models,
+      model,
       reportFrameProcessorError,
       reportFrameResult,
       resize,
     ],
   );
-
-  useEffect(() => {
-    return () => {
-      stopListeners();
-    };
-  }, [stopListeners]);
 
   useEffect(() => {
     if (isFocused && !endingTrip && !session.tripStartedAt) {
@@ -346,7 +287,7 @@ export function MonitoringScreen() {
     let cancelled = false;
 
     const prepareCamera = async () => {
-      if (models.fallbackModel || modelLoadingRef.current) {
+      if (model || modelLoadingRef.current) {
         return;
       }
 
@@ -359,13 +300,9 @@ export function MonitoringScreen() {
 
       try {
         modelLoadingRef.current = true;
-        const loadedFallbackModel = await loadModel();
+        const loadedModel = await loadModel();
         if (!cancelled) {
-          setModels({
-            eyeModel: null,
-            fallbackModel: loadedFallbackModel,
-            mouthModel: null,
-          });
+          setModel(loadedModel);
           setModelError(null);
           modelLoadingRef.current = false;
         }
@@ -388,7 +325,7 @@ export function MonitoringScreen() {
     return () => {
       cancelled = true;
     };
-  }, [hasPermission, models.fallbackModel, requestPermission]);
+  }, [hasPermission, model, requestPermission]);
 
   useEffect(() => {
     setSteeringConnected(isConnected);
@@ -407,74 +344,21 @@ export function MonitoringScreen() {
   }, [session.alertToken]);
 
   useEffect(() => {
-    let cancelled = false;
-
-    const syncEmergencyAlarm = async () => {
-      try {
-        if (session.alertActive) {
-          await playEmergencyAlarm();
-          return;
-        }
-
-        await stopEmergencyAlarm();
-      } catch (error) {
-        if (!cancelled) {
-          console.warn("Emergency alarm error:", error);
-        }
-      }
-    };
-
-    void syncEmergencyAlarm();
-
-    return () => {
-      cancelled = true;
-    };
-  }, [session.alertActive]);
-
-  useEffect(() => {
-    if (!session.tripStartedAt) {
-      emergencyCallAttemptedRef.current = false;
-      return;
-    }
-
-    if (session.alertToken <= 0 || emergencyCallAttemptedRef.current) {
-      return;
-    }
-
-    emergencyCallAttemptedRef.current = true;
-
-    void launchEmergencyCall().catch((error) => {
-      const message =
-        error instanceof Error ? error.message : "Unable to launch emergency calling.";
-      Alert.alert("Emergency call unavailable", message);
-    });
-  }, [session.alertToken, session.tripStartedAt]);
-
-  useEffect(() => {
     if (!isFocused) {
       Vibration.cancel();
     }
 
     return () => {
       Vibration.cancel();
-      void stopEmergencyAlarm();
       lastInferenceAt.value = 0;
       cachedDetection.value = EMPTY_DETECTION_SNAPSHOT;
       setDetectionSnapshot(EMPTY_DETECTION_SNAPSHOT);
     };
   }, [cachedDetection, isFocused, lastInferenceAt]);
 
-  useEffect(() => {
-    return () => {
-      void unloadEmergencyAlarm();
-    };
-  }, []);
-
   const handleEndTrip = async () => {
     setEndingTrip(true);
     Vibration.cancel();
-    await stopEmergencyAlarm();
-    emergencyCallAttemptedRef.current = false;
 
     try {
       await stopSession();
@@ -491,7 +375,7 @@ export function MonitoringScreen() {
         <Text style={styles.eyebrow}>Monitor</Text>
         <Text style={styles.title}>Live driver monitoring</Text>
         <Text style={styles.subtitle}>
-          The camera stays smooth at 30 FPS while face-aware ROI fusion runs twice per second.
+          The camera stays smooth at 30 FPS while classifier inference runs twice per second.
         </Text>
       </View>
 
@@ -520,7 +404,6 @@ export function MonitoringScreen() {
         />
 
         <StatsPanel
-          activeModels={activeModelSummary}
           cameraScore={Math.round(session.cameraScore * 100)}
           confidence={Math.round(detectionSnapshot.confidence * 100)}
           detectionAge={detectionAge}
@@ -762,7 +645,6 @@ function GripPanel({
 }
 
 type StatsPanelProps = {
-  activeModels: string;
   cameraScore: number;
   confidence: number;
   detectionAge: string;
@@ -778,7 +660,6 @@ type StatsPanelProps = {
 };
 
 function StatsPanel({
-  activeModels,
   cameraScore,
   confidence,
   detectionAge,
@@ -812,7 +693,6 @@ function StatsPanel({
         <MetricPill label="Yawn score" value={`${yawnScore}%`} />
         <MetricPill label="Yawning" value={yawning ? "Yes" : "No"} tone={yawning ? "danger" : "default"} />
         <MetricPill label="Detection" value={detectionLabel} />
-        <MetricPill label="Models" value={activeModels} />
         <MetricPill label="Confidence" value={`${confidence}%`} />
         <MetricPill label="Camera score" value={`${cameraScore}%`} />
         <MetricPill label="Status" value={driverStatus} tone={driverStatus === "DROWSY" ? "danger" : "accent"} />

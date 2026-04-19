@@ -90,7 +90,7 @@ android {
     namespace 'com.anonymous.drowsinessapp'
     defaultConfig {
         applicationId 'com.anonymous.drowsinessapp'
-        minSdkVersion Math.max(rootProject.ext.minSdkVersion, 26)
+        minSdkVersion rootProject.ext.minSdkVersion
         targetSdkVersion rootProject.ext.targetSdkVersion
         versionCode 1
         versionName "1.0.0"
