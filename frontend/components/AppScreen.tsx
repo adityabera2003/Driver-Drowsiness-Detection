@@ -27,7 +27,9 @@ export function AppScreen({
 
   return (
     <LinearGradient colors={["#020617", "#081120", "#020617"]} style={styles.gradient}>
-      <SafeAreaView style={styles.safeArea}>{content}</SafeAreaView>
+      <SafeAreaView edges={["top", "left", "right", "bottom"]} style={styles.safeArea}>
+        {content}
+      </SafeAreaView>
     </LinearGradient>
   );
 }

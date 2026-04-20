@@ -1,7 +1,7 @@
 export const MODEL_INPUT_WIDTH = 145;
 export const MODEL_INPUT_HEIGHT = 145;
 export const MODEL_INPUT_CHANNELS = 3;
-export const MODEL_LABELS = ["yawn", "no_yawn", "Closed", "Open"] as const;
+export const MODEL_LABELS = ["Open", "closed", "no_yawn", "yawn"] as const;
 export const MODEL_OUTPUT_SIZE = MODEL_LABELS.length;
 
 export type DrowsinessLabel = (typeof MODEL_LABELS)[number];
@@ -62,7 +62,7 @@ export function parseClassifierOutput(outputs: unknown[]): DrowsinessFrameResult
   }
 
   const label = MODEL_LABELS[bestIndex];
-  const eyeClosed = label === "Closed";
+  const eyeClosed = label === "closed";
   const yawning = label === "yawn";
 
   return {

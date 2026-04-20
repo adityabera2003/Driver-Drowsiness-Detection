@@ -12,9 +12,8 @@ export default function TabLayout() {
         tabBarActiveTintColor: "#38bdf8",
         tabBarInactiveTintColor: "#64748b",
         tabBarStyle: {
-          height: 60,
           paddingTop: 4,
-          paddingBottom: 6,
+          paddingBottom: 8,
           backgroundColor: "#020617",
           borderTopColor: "rgba(148, 163, 184, 0.12)",
         },

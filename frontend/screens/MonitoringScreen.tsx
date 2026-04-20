@@ -1,67 +1,88 @@
 import React, {
   useCallback,
   useEffect,
-  useMemo,
   useRef,
   useState,
   useSyncExternalStore,
 } from "react";
 import {
   ActivityIndicator,
+  Linking,
   Pressable,
+  ScrollView,
   StyleSheet,
   Text,
   Vibration,
   View,
 } from "react-native";
 import { Href, useRouter } from "expo-router";
+import { setAudioModeAsync, useAudioPlayer } from "expo-audio";
 import {
-  Camera,
-  useCameraFormat,
   useCameraDevice,
   useCameraPermission,
-  useFrameProcessor,
 } from "react-native-vision-camera";
-import { Worklets, useSharedValue } from "react-native-worklets-core";
-import { useResizePlugin } from "vision-camera-resize-plugin";
 import { useIsFocused } from "@react-navigation/native";
-
-import { loadModel } from "../ai/loadModel";
-import { AppScreen } from "../components/AppScreen";
 import {
-  DrowsinessFrameResult,
-  parseClassifierOutput,
-} from "../lib/drowsiness-model";
-import { preprocessCameraFrame } from "../lib/drowsiness-preprocessing";
-import { useBLE } from "../hooks/useBLE";
+  Delegate,
+  MediapipeCamera,
+  RunningMode,
+  useFaceLandmarkDetection,
+  type FaceLandmarkDetectionResultBundle,
+} from "react-native-mediapipe";
+
+import { AppScreen } from "../components/AppScreen";
+import { useDriverProfile } from "../hooks/use-driver-profile";
+import { MAX_RECONNECT_ATTEMPTS, useBLE } from "../hooks/useBLE";
 import {
   getFocusScore,
   getMonitoringSessionState,
   onFrame,
   onGripData,
+  setCameraEnabled,
   setSteeringConnected,
   startSession,
   stopSession,
   subscribeToMonitoringSession,
 } from "../services/monitoringSession";
 
-type LoadedModel = Awaited<ReturnType<typeof loadModel>>;
-type DetectionSnapshot = DrowsinessFrameResult & {
-  inferenceAt: number;
+type FaceLandmark = {
+  x: number;
+  y: number;
+  z?: number;
 };
 
-const CAMERA_PREVIEW_FPS = 30;
-const MAX_INFERENCE_RATE_FPS = 2;
-const INFERENCE_INTERVAL_MS = 1000 / MAX_INFERENCE_RATE_FPS;
-const FRAME_PROCESSOR_ERROR_COOLDOWN_MS = 5000;
+type DetectionSnapshot = {
+  ear: number;
+  eyeClosed: boolean;
+  eyeFrames: number;
+  faceDetected: boolean;
+  inferenceAt: number;
+  mar: number;
+  yawning: boolean;
+  yawnFrames: number;
+};
+
+type EmergencyPhase = "watching" | "alarming" | "calling";
+
+const EAR_THRESH = 0.20;
+const MAR_THRESH = 0.5;
+const EYE_FRAME_LIMIT = 20;
+const YAWN_FRAME_LIMIT = 8;
+const LEFT_EYE = [33, 160, 158, 133, 153, 144] as const;
+const RIGHT_EYE = [362, 385, 387, 263, 373, 380] as const;
+const FALLBACK_EMERGENCY_NUMBER = "112";
+const DROWSY_ALARM_DELAY_MS = 10000;
+const ALARM_TO_CALL_DELAY_MS = 15000;
+const ALARM_VIBRATION_PATTERN = [0, 700, 250, 700, 250, 1200] as const;
 const EMPTY_DETECTION_SNAPSHOT: DetectionSnapshot = {
-  confidence: 0,
+  ear: 0,
   eyeClosed: false,
+  eyeFrames: 0,
+  faceDetected: false,
   inferenceAt: 0,
-  isDrowsy: false,
-  label: "Open",
-  probabilities: [0, 0, 0, 0],
+  mar: 0,
   yawning: false,
+  yawnFrames: 0,
 };
 const homeRoute = "/(tabs)/home" as Href;
 
@@ -77,16 +98,27 @@ function getBleStateColor(state: string) {
   return "#94a3b8";
 }
 
-function getConnectionLabel(connectionStatus: ReturnType<typeof useBLE>["connectionStatus"]) {
+function getConnectionLabel(
+  connectionStatus: ReturnType<typeof useBLE>["connectionStatus"],
+  reconnectAttempt: number,
+) {
   switch (connectionStatus) {
     case "connected":
       return "Connected";
     case "scanning":
-      return "Scanning";
+      return "Scanning…";
     case "connecting":
-      return "Subscribing";
+      return "Subscribing…";
     case "requesting-permissions":
       return "Checking permissions";
+    case "reconnecting":
+      return `Reconnecting ${reconnectAttempt}/${MAX_RECONNECT_ATTEMPTS}`;
+    case "permission-denied":
+      return "Permission denied";
+    case "bluetooth-off":
+      return "Bluetooth off";
+    case "enabling-bluetooth":
+      return "Turning Bluetooth on";
     case "error":
       return "Connection error";
     default:
@@ -97,9 +129,15 @@ function getConnectionLabel(connectionStatus: ReturnType<typeof useBLE>["connect
 function isBleBusy(connectionStatus: ReturnType<typeof useBLE>["connectionStatus"]) {
   return (
     connectionStatus === "requesting-permissions" ||
+    connectionStatus === "enabling-bluetooth" ||
     connectionStatus === "scanning" ||
-    connectionStatus === "connecting"
+    connectionStatus === "connecting" ||
+    connectionStatus === "reconnecting"
   );
+}
+
+function showSettingsButton(connectionStatus: ReturnType<typeof useBLE>["connectionStatus"]) {
+  return connectionStatus === "permission-denied";
 }
 
 function getCameraStatus(
@@ -133,6 +171,10 @@ function getCameraStatus(
 }
 
 function getEyeStatus(snapshot: DetectionSnapshot) {
+  if (!snapshot.faceDetected) {
+    return "No face";
+  }
+
   if (snapshot.eyeClosed) {
     return "Closed";
   }
@@ -140,29 +182,52 @@ function getEyeStatus(snapshot: DetectionSnapshot) {
   return "Open";
 }
 
-function formatInferenceLag(inferenceAt: number) {
-  if (!inferenceAt) {
-    return "--";
-  }
-
-  const elapsedSeconds = Math.max(0, (Date.now() - inferenceAt) / 1000);
-  return `${elapsedSeconds.toFixed(1)}s`;
+function distance(pointA: FaceLandmark, pointB: FaceLandmark) {
+  const dx = pointA.x - pointB.x;
+  const dy = pointA.y - pointB.y;
+  return Math.sqrt(dx * dx + dy * dy);
 }
+
+function calculateEar(eye: readonly number[], landmarks: FaceLandmark[]) {
+  const a = distance(landmarks[eye[1]], landmarks[eye[5]]);
+  const b = distance(landmarks[eye[2]], landmarks[eye[4]]);
+  const c = distance(landmarks[eye[0]], landmarks[eye[3]]);
+
+  return c > 0 ? (a + b) / (2 * c) : 0;
+}
+
+function calculateMar(landmarks: FaceLandmark[]) {
+  const vertical = distance(landmarks[13], landmarks[14]);
+  const horizontal = distance(landmarks[78], landmarks[308]);
+
+  return horizontal > 0 ? vertical / horizontal : 0;
+}
+
+function normalizePhoneNumber(value: string | null | undefined) {
+  const digits = (value ?? "").replace(/\D/g, "");
+  return digits.length >= 3 ? digits : FALLBACK_EMERGENCY_NUMBER;
+}
+
 
 export function MonitoringScreen() {
   const router = useRouter();
   const isFocused = useIsFocused();
+  const { profile } = useDriverProfile();
   const { hasPermission, requestPermission } = useCameraPermission();
   const device = useCameraDevice("front");
-  const cameraFormat = useCameraFormat(device, [{ fps: CAMERA_PREVIEW_FPS }]);
-  const { resize } = useResizePlugin();
-  const modelLoadingRef = useRef(false);
-  const lastFrameProcessorErrorAtRef = useRef(0);
-  const lastInferenceAt = useSharedValue(0);
-  const cachedDetection = useSharedValue<DetectionSnapshot>(EMPTY_DETECTION_SNAPSHOT);
-  const [model, setModel] = useState<LoadedModel | null>(null);
+  const alarmPlayer = useAudioPlayer(require("../assets/sounds/alarm.wav"));
   const [modelError, setModelError] = useState<string | null>(null);
   const [endingTrip, setEndingTrip] = useState(false);
+  const [emergencyPhase, setEmergencyPhase] = useState<EmergencyPhase | null>(null);
+  const [emergencyCountdown, setEmergencyCountdown] = useState<number | null>(null);
+  const [emergencyCalling, setEmergencyCalling] = useState(false);
+  const eyeFramesRef = useRef(0);
+  const yawnFramesRef = useRef(0);
+  const emergencyTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const emergencyStartedAtRef = useRef<number | null>(null);
+  const emergencyPhaseRef = useRef<EmergencyPhase | null>(null);
+  const emergencyCancelledRef = useRef(false);
+  const emergencyTriggeredRef = useRef(false);
   const [detectionSnapshot, setDetectionSnapshot] =
     useState<DetectionSnapshot>(EMPTY_DETECTION_SNAPSHOT);
 
@@ -171,111 +236,92 @@ export function MonitoringScreen() {
     getMonitoringSessionState,
     getMonitoringSessionState,
   );
-  const { connect, connectionStatus, data, disconnect, error, isConnected, stateTone } =
+  const { connect, connectionStatus, data, disconnect, error, isConnected, openSettings, reconnectAttempt, stateTone } =
     useBLE();
 
-  const modelReady = Boolean(model);
+  const handleFaceLandmarks = useCallback((bundle: FaceLandmarkDetectionResultBundle) => {
+    setModelError(null);
+
+    const landmarks = bundle.results[0]?.faceLandmarks[0];
+    if (!landmarks || landmarks.length <= 308) {
+      setDetectionSnapshot({
+        ...EMPTY_DETECTION_SNAPSHOT,
+        inferenceAt: Date.now(),
+      });
+      return;
+    }
+
+    const ear =
+      (calculateEar(LEFT_EYE, landmarks) + calculateEar(RIGHT_EYE, landmarks)) / 2;
+    const mar = calculateMar(landmarks);
+
+    eyeFramesRef.current = ear < EAR_THRESH ? eyeFramesRef.current + 1 : 0;
+    yawnFramesRef.current =
+      mar > MAR_THRESH ? yawnFramesRef.current + 1 : Math.max(0, yawnFramesRef.current - 1);
+
+    const eyeClosed = eyeFramesRef.current > EYE_FRAME_LIMIT;
+    const yawning = yawnFramesRef.current > YAWN_FRAME_LIMIT;
+    const snapshot: DetectionSnapshot = {
+      ear,
+      eyeClosed,
+      eyeFrames: eyeFramesRef.current,
+      faceDetected: true,
+      inferenceAt: Date.now(),
+      mar,
+      yawning,
+      yawnFrames: yawnFramesRef.current,
+    };
+
+    setDetectionSnapshot(snapshot);
+    onFrame({
+      eyeClosed,
+      yawning,
+    });
+  }, []);
+
+  const handleFaceLandmarkError = useCallback((error: { message?: string }) => {
+    console.warn("MediaPipe face landmark warning:", error.message ?? error);
+    setModelError("Face landmark detection unavailable.");
+  }, []);
+
+  const faceLandmarkDetection = useFaceLandmarkDetection(
+    handleFaceLandmarks,
+    handleFaceLandmarkError,
+    RunningMode.LIVE_STREAM,
+    "face_landmarker.task",
+    {
+      delegate: Delegate.CPU,
+      minFaceDetectionConfidence: 0.5,
+      minFacePresenceConfidence: 0.5,
+      minTrackingConfidence: 0.5,
+      mirrorMode: "mirror-front-only",
+      numFaces: 1,
+    },
+  );
+
   const cameraPreviewReady =
     isFocused &&
     session.cameraEnabled &&
     hasPermission &&
-    Boolean(device) &&
-    Boolean(cameraFormat);
-  const cameraProcessingReady = cameraPreviewReady && modelReady;
+    Boolean(device);
+  const cameraProcessingReady = cameraPreviewReady && !modelError;
+  const noFaceDetected = cameraProcessingReady && !detectionSnapshot.faceDetected;
   const bleState = data?.state ?? "UNKNOWN";
   const bleStateColor = getBleStateColor(bleState);
-  const connectionLabel = getConnectionLabel(connectionStatus);
+  const connectionLabel = getConnectionLabel(connectionStatus, reconnectAttempt);
   const isBusy = isBleBusy(connectionStatus);
   const focusScore = getFocusScore(session);
   const scorePercent = Math.round(session.weightedScore * 100);
-  const eyeScorePercent = Math.round(session.eyeScore * 100);
   const gripScorePercent = Math.round(session.gripScore * 100);
   const cameraStatus = getCameraStatus(
     hasPermission,
     Boolean(device),
-    Boolean(cameraFormat),
-    modelReady,
+    true,
+    !modelError,
     session.cameraEnabled,
   );
   const eyeStatus = getEyeStatus(detectionSnapshot);
-  const detectionAge = formatInferenceLag(detectionSnapshot.inferenceAt);
-
-  const handleFrameResult = useCallback((result: DetectionSnapshot) => {
-    setModelError((current) =>
-      current === "Detection temporarily unavailable." ? null : current,
-    );
-    setDetectionSnapshot(result);
-    onFrame({
-      eyeClosed: result.eyeClosed,
-      yawning: result.yawning,
-    });
-  }, []);
-
-  const handleFrameProcessorError = useCallback((message: string) => {
-    const now = Date.now();
-    if (now - lastFrameProcessorErrorAtRef.current < FRAME_PROCESSOR_ERROR_COOLDOWN_MS) {
-      return;
-    }
-
-    lastFrameProcessorErrorAtRef.current = now;
-    console.warn("Frame processor warning:", message);
-    setModelError("Detection temporarily unavailable.");
-  }, []);
-
-  const reportFrameResult = useMemo(
-    () => Worklets.createRunOnJS(handleFrameResult),
-    [handleFrameResult],
-  );
-  const reportFrameProcessorError = useMemo(
-    () => Worklets.createRunOnJS(handleFrameProcessorError),
-    [handleFrameProcessorError],
-  );
-
-  const frameProcessor = useFrameProcessor(
-    (frame) => {
-      "worklet";
-
-      if (!model) {
-        return;
-      }
-
-      const now =
-        typeof performance !== "undefined" && typeof performance.now === "function"
-          ? performance.now()
-          : Date.now();
-
-      if (now - lastInferenceAt.value < INFERENCE_INTERVAL_MS) {
-        return;
-      }
-
-      lastInferenceAt.value = now;
-
-      try {
-        const input = preprocessCameraFrame(frame, resize);
-        const outputs = model.runSync([input]);
-        const parsed = parseClassifierOutput(outputs);
-        const snapshot = {
-          ...parsed,
-          inferenceAt: Date.now(),
-        };
-
-        cachedDetection.value = snapshot;
-        reportFrameResult(snapshot);
-      } catch (error) {
-        const message =
-          error instanceof Error ? error.message : "Unknown frame processing error";
-        reportFrameProcessorError(message);
-      }
-    },
-    [
-      cachedDetection,
-      lastInferenceAt,
-      model,
-      reportFrameProcessorError,
-      reportFrameResult,
-      resize,
-    ],
-  );
+  const emergencyNumber = normalizePhoneNumber(profile?.emergencyContact);
 
   useEffect(() => {
     if (isFocused && !endingTrip && !session.tripStartedAt) {
@@ -284,48 +330,14 @@ export function MonitoringScreen() {
   }, [endingTrip, isFocused, session.tripStartedAt]);
 
   useEffect(() => {
-    let cancelled = false;
-
     const prepareCamera = async () => {
-      if (model || modelLoadingRef.current) {
-        return;
-      }
-
       if (!hasPermission) {
-        const granted = await requestPermission();
-        if (!granted) {
-          return;
-        }
-      }
-
-      try {
-        modelLoadingRef.current = true;
-        const loadedModel = await loadModel();
-        if (!cancelled) {
-          setModel(loadedModel);
-          setModelError(null);
-          modelLoadingRef.current = false;
-        }
-      } catch (loadError) {
-        if (!cancelled) {
-          setModelError(
-            loadError instanceof Error ? loadError.message : "Unable to load model.",
-          );
-          modelLoadingRef.current = false;
-        }
-      } finally {
-        if (cancelled) {
-          modelLoadingRef.current = false;
-        }
+        await requestPermission();
       }
     };
 
     void prepareCamera();
-
-    return () => {
-      cancelled = true;
-    };
-  }, [hasPermission, model, requestPermission]);
+  }, [hasPermission, requestPermission]);
 
   useEffect(() => {
     setSteeringConnected(isConnected);
@@ -344,21 +356,179 @@ export function MonitoringScreen() {
   }, [session.alertToken]);
 
   useEffect(() => {
+    void setAudioModeAsync({
+      allowsRecording: false,
+      interruptionMode: "doNotMix",
+      playsInSilentMode: true,
+      shouldPlayInBackground: false,
+      shouldRouteThroughEarpiece: false,
+    });
+  }, []);
+
+  const setEmergencyStage = useCallback((phase: EmergencyPhase | null) => {
+    emergencyPhaseRef.current = phase;
+    setEmergencyPhase(phase);
+  }, []);
+
+  const clearEmergencyTimer = useCallback(() => {
+    if (emergencyTimerRef.current) {
+      clearInterval(emergencyTimerRef.current);
+      emergencyTimerRef.current = null;
+    }
+
+    emergencyStartedAtRef.current = null;
+    setEmergencyCountdown(null);
+  }, []);
+
+  const stopAlarm = useCallback(() => {
+    try {
+      alarmPlayer.pause();
+      void alarmPlayer.seekTo(0);
+    } catch {
+      // Alarm may not be loaded yet.
+    }
+
+    Vibration.cancel();
+  }, [alarmPlayer]);
+
+  const startAlarm = useCallback(async () => {
+    try {
+      alarmPlayer.loop = true;
+      alarmPlayer.volume = 1;
+      await alarmPlayer.seekTo(0);
+      alarmPlayer.play();
+    } catch {
+      // Vibration still runs if audio playback is unavailable.
+    }
+
+    Vibration.vibrate([...ALARM_VIBRATION_PATTERN], true);
+  }, [alarmPlayer]);
+
+  const triggerEmergencyCall = useCallback(async () => {
+    if (emergencyTriggeredRef.current) {
+      return;
+    }
+
+    emergencyTriggeredRef.current = true;
+    setEmergencyStage("calling");
+    setEmergencyCalling(true);
+    clearEmergencyTimer();
+    stopAlarm();
+    Vibration.vibrate([0, 500, 200, 500]);
+
+    try {
+      await Linking.openURL(`tel:${emergencyNumber}`);
+    } catch {
+      setEmergencyCalling(false);
+    }
+  }, [clearEmergencyTimer, emergencyNumber, setEmergencyStage, stopAlarm]);
+
+  useEffect(() => {
+    const shouldEscalate =
+      Boolean(session.tripStartedAt) &&
+      session.alertActive &&
+      !emergencyCancelledRef.current &&
+      !emergencyTriggeredRef.current;
+
+    if (!shouldEscalate) {
+      if (!session.alertActive) {
+        emergencyCancelledRef.current = false;
+        emergencyTriggeredRef.current = false;
+        setEmergencyCalling(false);
+      }
+
+      clearEmergencyTimer();
+      setEmergencyStage(null);
+      stopAlarm();
+      return;
+    }
+
+    if (emergencyTimerRef.current) {
+      return;
+    }
+
+    emergencyStartedAtRef.current = Date.now();
+    setEmergencyStage("watching");
+    setEmergencyCountdown(Math.ceil(DROWSY_ALARM_DELAY_MS / 1000));
+
+    emergencyTimerRef.current = setInterval(() => {
+      const startedAt = emergencyStartedAtRef.current;
+      const phase = emergencyPhaseRef.current;
+      if (!startedAt) {
+        return;
+      }
+
+      const duration =
+        phase === "alarming" ? ALARM_TO_CALL_DELAY_MS : DROWSY_ALARM_DELAY_MS;
+      const remainingMs = duration - (Date.now() - startedAt);
+      const remainingSeconds = Math.max(0, Math.ceil(remainingMs / 1000));
+      setEmergencyCountdown(remainingSeconds);
+
+      if (remainingMs > 0) {
+        return;
+      }
+
+      if (phase === "watching") {
+        emergencyStartedAtRef.current = Date.now();
+        setEmergencyStage("alarming");
+        setEmergencyCountdown(Math.ceil(ALARM_TO_CALL_DELAY_MS / 1000));
+        void startAlarm();
+        return;
+      }
+
+      if (phase === "alarming") {
+        void triggerEmergencyCall();
+      }
+    }, 500);
+
+    return () => {
+      clearEmergencyTimer();
+    };
+  }, [
+    clearEmergencyTimer,
+    session.alertActive,
+    session.tripStartedAt,
+    setEmergencyStage,
+    startAlarm,
+    stopAlarm,
+    triggerEmergencyCall,
+  ]);
+
+  useEffect(() => {
     if (!isFocused) {
       Vibration.cancel();
+      stopAlarm();
     }
 
     return () => {
       Vibration.cancel();
-      lastInferenceAt.value = 0;
-      cachedDetection.value = EMPTY_DETECTION_SNAPSHOT;
+      stopAlarm();
+      eyeFramesRef.current = 0;
+      yawnFramesRef.current = 0;
       setDetectionSnapshot(EMPTY_DETECTION_SNAPSHOT);
     };
-  }, [cachedDetection, isFocused, lastInferenceAt]);
+  }, [isFocused, stopAlarm]);
+
+  const handleToggleCamera = useCallback(() => {
+    setCameraEnabled(!session.cameraEnabled);
+  }, [session.cameraEnabled]);
+
+  const handleCancelEmergencyCall = useCallback(() => {
+    emergencyCancelledRef.current = true;
+    emergencyTriggeredRef.current = false;
+    setEmergencyStage(null);
+    setEmergencyCalling(false);
+    clearEmergencyTimer();
+    stopAlarm();
+  }, [clearEmergencyTimer, setEmergencyStage, stopAlarm]);
 
   const handleEndTrip = async () => {
     setEndingTrip(true);
     Vibration.cancel();
+    emergencyCancelledRef.current = true;
+    clearEmergencyTimer();
+    setEmergencyStage(null);
+    stopAlarm();
 
     try {
       await stopSession();
@@ -375,17 +545,28 @@ export function MonitoringScreen() {
         <Text style={styles.eyebrow}>Monitor</Text>
         <Text style={styles.title}>Live driver monitoring</Text>
         <Text style={styles.subtitle}>
-          The camera stays smooth at 30 FPS while classifier inference runs twice per second.
+          Watching your eyes and steering in real time. Stay alert and drive safe.
         </Text>
       </View>
 
-      <View style={styles.mainPanel}>
+      <ScrollView
+        style={styles.mainPanel}
+        contentContainerStyle={styles.mainPanelContent}
+        showsVerticalScrollIndicator={false}
+      >
         <ScorePanel
           alertReason={session.lastAlertReason}
           alerts={session.drowsyEvents}
+          cameraEnabled={session.cameraEnabled}
           cameraStatus={cameraStatus}
           driverStatus={session.driverStatus}
+          emergencyCalling={emergencyCalling}
+          emergencyCountdown={emergencyCountdown}
+          emergencyNumber={emergencyNumber}
+          emergencyPhase={emergencyPhase}
           focusScore={focusScore}
+          onCancelEmergencyCall={handleCancelEmergencyCall}
+          onToggleCamera={handleToggleCamera}
           score={scorePercent}
         />
 
@@ -400,35 +581,32 @@ export function MonitoringScreen() {
           gripScore={gripScorePercent}
           isBusy={isBusy}
           isConnected={isConnected}
+          openSettings={openSettings}
+          showSettings={showSettingsButton(connectionStatus)}
           stateTone={stateTone}
         />
 
         <StatsPanel
           cameraScore={Math.round(session.cameraScore * 100)}
-          confidence={Math.round(detectionSnapshot.confidence * 100)}
-          detectionAge={detectionAge}
-          detectionLabel={detectionSnapshot.label}
-          driverStatus={session.driverStatus}
-          eyeScore={eyeScorePercent}
+          detectionSnapshot={detectionSnapshot}
           eyeStatus={eyeStatus}
-          frameStatus={session.lastFrameAt ? "Receiving detections" : "Waiting for detections"}
           perclos={session.perclos}
-          weightedScore={scorePercent}
           yawning={session.yawning}
           yawnScore={Math.round(session.yawnScore * 100)}
         />
-      </View>
+      </ScrollView>
 
       <FloatingCamera
         alertActive={session.alertActive}
+        cameraEnabled={session.cameraEnabled}
         cameraPreviewReady={cameraPreviewReady}
         cameraProcessingReady={cameraProcessingReady}
         cameraStatus={cameraStatus}
         detectionSnapshot={detectionSnapshot}
-        device={device}
-        format={cameraFormat}
-        frameProcessor={frameProcessor}
+        faceLandmarkDetection={faceLandmarkDetection}
         modelError={modelError}
+        noFaceDetected={noFaceDetected}
+        onToggleCamera={handleToggleCamera}
       />
 
       <View pointerEvents="box-none" style={styles.endTripBar}>
@@ -455,50 +633,56 @@ export function MonitoringScreen() {
 
 type FloatingCameraProps = {
   alertActive: boolean;
+  cameraEnabled: boolean;
   cameraPreviewReady: boolean;
   cameraProcessingReady: boolean;
   cameraStatus: string;
   detectionSnapshot: DetectionSnapshot;
-  device: ReturnType<typeof useCameraDevice>;
-  format: ReturnType<typeof useCameraFormat>;
-  frameProcessor: ReturnType<typeof useFrameProcessor>;
+  faceLandmarkDetection: ReturnType<typeof useFaceLandmarkDetection>;
   modelError: string | null;
+  noFaceDetected: boolean;
+  onToggleCamera: () => void;
 };
 
 function FloatingCamera({
   alertActive,
+  cameraEnabled,
   cameraPreviewReady,
   cameraProcessingReady,
   cameraStatus,
   detectionSnapshot,
-  device,
-  format,
-  frameProcessor,
+  faceLandmarkDetection,
   modelError,
+  noFaceDetected,
+  onToggleCamera,
 }: FloatingCameraProps) {
   return (
     <View style={styles.floatingCamera}>
-      {device && format ? (
-        <Camera
-          audio={false}
-          device={device}
-          enableBufferCompression={false}
-          format={format}
-          fps={CAMERA_PREVIEW_FPS}
-          frameProcessor={cameraProcessingReady ? frameProcessor : undefined}
-          isActive={cameraPreviewReady}
-          photo={false}
+      {cameraEnabled && cameraPreviewReady ? (
+        <MediapipeCamera
+          activeCamera="front"
           resizeMode="cover"
+          solution={faceLandmarkDetection}
           style={styles.camera}
         />
       ) : null}
-      {cameraPreviewReady ? (
+
+      {!cameraEnabled ? (
+        <View style={styles.cameraOverlay}>
+          <Text style={styles.cameraStatusText}>Camera off</Text>
+          <Pressable
+            accessibilityRole="button"
+            onPress={onToggleCamera}
+            style={styles.cameraToggleButton}
+          >
+            <Text style={styles.cameraToggleButtonText}>Turn on</Text>
+          </Pressable>
+        </View>
+      ) : cameraPreviewReady ? (
         <>
-          <View style={styles.cameraLiveBadge}>
-            <Text style={styles.cameraLiveText}>
-              {cameraProcessingReady
-                ? `${MAX_INFERENCE_RATE_FPS} FPS inference`
-                : "Preparing ML"}
+          <View style={[styles.cameraLiveBadge, noFaceDetected && styles.cameraLiveBadgeWarn]}>
+            <Text style={[styles.cameraLiveText, noFaceDetected && styles.cameraLiveTextWarn]}>
+              {cameraProcessingReady ? (noFaceDetected ? "No face" : "Scanning") : "Starting up"}
             </Text>
           </View>
           <View style={styles.cameraHud}>
@@ -508,7 +692,7 @@ function FloatingCamera({
             />
             <HudLine
               label="Yawn"
-              value={cameraProcessingReady ? (detectionSnapshot.yawning ? "Yes" : "No") : "--"}
+              value={cameraProcessingReady ? (detectionSnapshot.faceDetected ? (detectionSnapshot.yawning ? "Yes" : "No") : "--") : "--"}
             />
             <HudLine label="Status" value={alertActive ? "DROWSY" : "ACTIVE"} />
           </View>
@@ -523,6 +707,17 @@ function FloatingCamera({
           <Text style={styles.cameraStatusText}>{modelError ?? cameraStatus}</Text>
         </View>
       )}
+
+      {cameraEnabled ? (
+        <Pressable
+          accessibilityLabel="Turn camera off"
+          accessibilityRole="button"
+          onPress={onToggleCamera}
+          style={styles.cameraFloatingToggleButton}
+        >
+          <Text style={styles.cameraFloatingToggleText}>Off</Text>
+        </Pressable>
+      ) : null}
     </View>
   );
 }
@@ -539,21 +734,46 @@ function HudLine({ label, value }: { label: string; value: string }) {
 type ScorePanelProps = {
   alertReason: string | null;
   alerts: number;
+  cameraEnabled: boolean;
   cameraStatus: string;
   driverStatus: string;
+  emergencyCalling: boolean;
+  emergencyCountdown: number | null;
+  emergencyNumber: string;
+  emergencyPhase: EmergencyPhase | null;
   focusScore: number;
+  onCancelEmergencyCall: () => void;
+  onToggleCamera: () => void;
   score: number;
 };
 
 function ScorePanel({
   alertReason,
   alerts,
+  cameraEnabled,
   cameraStatus,
   driverStatus,
+  emergencyCalling,
+  emergencyCountdown,
+  emergencyNumber,
+  emergencyPhase,
   focusScore,
+  onCancelEmergencyCall,
+  onToggleCamera,
   score,
 }: ScorePanelProps) {
   const scoreTone = score >= 50 ? styles.scoreDanger : styles.scoreSafe;
+  const showEmergencyWarning = emergencyPhase !== null || emergencyCalling;
+  const emergencyTitle =
+    emergencyPhase === "watching"
+      ? `Alarm in ${emergencyCountdown}s`
+      : emergencyCalling || emergencyPhase === "calling"
+        ? `Calling ${emergencyNumber}`
+        : `Emergency call in ${emergencyCountdown}s`;
+  const emergencyText =
+    emergencyPhase === "watching"
+      ? "Stay alert. A loud alarm will start if drowsiness continues."
+      : "Loud alarm active. The phone call screen will open if there is no response.";
 
   return (
     <View style={styles.scorePanel}>
@@ -566,11 +786,41 @@ function ScorePanel({
       <View style={styles.scoreStats}>
         <MetricPill label="Focus" value={`${focusScore}%`} />
         <MetricPill label="Alerts" value={alerts.toString()} tone={alerts > 0 ? "danger" : "default"} />
-        <MetricPill label="Camera" value={cameraStatus} />
+        <Pressable
+          accessibilityLabel={cameraEnabled ? "Turn camera off" : "Turn camera on"}
+          accessibilityRole="button"
+          onPress={onToggleCamera}
+          style={[styles.metricPill, styles.cameraPill]}
+        >
+          <Text style={styles.metricLabel}>Camera</Text>
+          <Text style={[styles.metricValue, cameraEnabled ? styles.metricAccent : styles.metricMuted]}>
+            {cameraEnabled ? cameraStatus : "Off"}
+          </Text>
+          <Text style={styles.cameraButtonAction}>
+            {cameraEnabled ? "Tap to turn off" : "Tap to turn on"}
+          </Text>
+        </Pressable>
       </View>
       <Text style={styles.alertLine}>
         {alertReason ? alertReason : "No active alerts"}
       </Text>
+      {showEmergencyWarning ? (
+        <View style={styles.emergencyBox}>
+          <Text style={styles.emergencyTitle}>{emergencyTitle}</Text>
+          <Text style={styles.emergencyText}>{emergencyText}</Text>
+          {!emergencyCalling ? (
+            <Pressable
+              accessibilityRole="button"
+              onPress={onCancelEmergencyCall}
+              style={styles.emergencyCancelButton}
+            >
+              <Text style={styles.emergencyCancelText}>
+                {emergencyPhase === "watching" ? "I'm awake" : "Stop alarm"}
+              </Text>
+            </Pressable>
+          ) : null}
+        </View>
+      ) : null}
     </View>
   );
 }
@@ -586,6 +836,8 @@ type GripPanelProps = {
   gripScore: number;
   isBusy: boolean;
   isConnected: boolean;
+  openSettings: () => void;
+  showSettings: boolean;
   stateTone: ReturnType<typeof useBLE>["stateTone"];
 };
 
@@ -600,6 +852,8 @@ function GripPanel({
   gripScore,
   isBusy,
   isConnected,
+  openSettings,
+  showSettings,
   stateTone,
 }: GripPanelProps) {
   return (
@@ -631,73 +885,80 @@ function GripPanel({
       </View>
 
       <View style={styles.metricGrid}>
-        <MetricPill label="BLE" value={connectionLabel} tone={isConnected ? "accent" : "default"} />
+        <MetricPill label="Sensor" value={connectionLabel} tone={isConnected ? "accent" : "default"} />
         <MetricPill label="Grip score" value={`${gripScore}%`} tone={stateTone} />
-        <MetricPill label="Grip" value={data ? `${Math.round(data.fsrValue)}` : "--"} />
-        <MetricPill label="Avg" value={data ? `${Math.round(data.averageGrip)}` : "--"} />
-        <MetricPill label="Drop" value={data ? `${data.dropPercent.toFixed(1)}%` : "--"} />
-        <MetricPill label="Fatigue" value={data ? `${Math.round(data.fatigueScore)}/100` : "--"} tone={stateTone} />
+        <MetricPill label="Grip drop" value={data ? `${data.dropPercent.toFixed(1)}%` : "--"} />
+        <MetricPill label="Grip fatigue" value={data ? `${Math.round(data.fatigueScore)}/100` : "--"} tone={stateTone} />
       </View>
 
       {error ? <Text style={styles.errorText}>{error}</Text> : null}
+      {showSettings ? (
+        <Pressable
+          accessibilityRole="button"
+          onPress={openSettings}
+          style={styles.openSettingsButton}
+        >
+          <Text style={styles.openSettingsText}>Open Settings</Text>
+        </Pressable>
+      ) : null}
     </View>
   );
 }
 
 type StatsPanelProps = {
   cameraScore: number;
-  confidence: number;
-  detectionAge: string;
-  detectionLabel: string;
-  driverStatus: string;
-  eyeScore: number;
+  detectionSnapshot: DetectionSnapshot;
   eyeStatus: string;
-  frameStatus: string;
   perclos: number;
-  weightedScore: number;
   yawning: boolean;
   yawnScore: number;
 };
 
 function StatsPanel({
   cameraScore,
-  confidence,
-  detectionAge,
-  detectionLabel,
-  driverStatus,
-  eyeScore,
+  detectionSnapshot,
   eyeStatus,
-  frameStatus,
   perclos,
-  weightedScore,
   yawning,
   yawnScore,
 }: StatsPanelProps) {
   return (
     <View style={styles.panel}>
-      <Text style={styles.panelLabel}>ML pipeline</Text>
+      <Text style={styles.panelLabel}>Detection details</Text>
       <View style={styles.metricGrid}>
-        <MetricPill label="Frames" value={frameStatus} tone="accent" />
         <MetricPill
-          label="Inference"
-          value={`${MAX_INFERENCE_RATE_FPS.toFixed(0)} FPS`}
-          tone="accent"
-        />
-        <MetricPill label="Eye score" value={`${eyeScore}%`} />
-        <MetricPill
-          label="Eye status"
+          label="Eyes"
           value={eyeStatus}
-          tone={eyeStatus === "Closed" ? "danger" : "accent"}
+          tone={eyeStatus === "Closed" ? "danger" : eyeStatus === "Open" ? "accent" : "default"}
         />
-        <MetricPill label="PERCLOS" value={`${Math.round(perclos * 100)}%`} />
-        <MetricPill label="Yawn score" value={`${yawnScore}%`} />
-        <MetricPill label="Yawning" value={yawning ? "Yes" : "No"} tone={yawning ? "danger" : "default"} />
-        <MetricPill label="Detection" value={detectionLabel} />
-        <MetricPill label="Confidence" value={`${confidence}%`} />
-        <MetricPill label="Camera score" value={`${cameraScore}%`} />
-        <MetricPill label="Status" value={driverStatus} tone={driverStatus === "DROWSY" ? "danger" : "accent"} />
-        <MetricPill label="Age" value={detectionAge} />
-        <MetricPill label="Final score" value={`${weightedScore}%`} tone={weightedScore >= 50 ? "danger" : "accent"} />
+        <MetricPill
+          label="Yawning"
+          value={yawning ? "Yes" : "No"}
+          tone={yawning ? "danger" : "default"}
+        />
+        <MetricPill
+          label="Eyes closed"
+          value={`${Math.round(perclos * 100)}%`}
+          tone={perclos > 0.5 ? "danger" : "default"}
+        />
+        <MetricPill
+          label="EAR"
+          value={detectionSnapshot.faceDetected ? detectionSnapshot.ear.toFixed(2) : "--"}
+          tone={detectionSnapshot.eyeFrames > EYE_FRAME_LIMIT ? "danger" : "default"}
+        />
+        <MetricPill
+          label="MAR"
+          value={detectionSnapshot.faceDetected ? detectionSnapshot.mar.toFixed(2) : "--"}
+          tone={detectionSnapshot.yawnFrames > YAWN_FRAME_LIMIT ? "danger" : "default"}
+        />
+        <MetricPill label="Eye frames" value={detectionSnapshot.eyeFrames.toString()} />
+        <MetricPill label="Yawn frames" value={detectionSnapshot.yawnFrames.toString()} />
+        <MetricPill
+          label="Yawn level"
+          value={`${yawnScore}%`}
+          tone={yawnScore >= 50 ? "danger" : "default"}
+        />
+        <MetricPill label="Camera reading" value={`${cameraScore}%`} />
       </View>
     </View>
   );
@@ -759,7 +1020,10 @@ const styles = StyleSheet.create({
   },
   mainPanel: {
     flex: 1,
+  },
+  mainPanelContent: {
     gap: 12,
+    paddingBottom: 16,
   },
   scorePanel: {
     borderWidth: 1,
@@ -794,6 +1058,39 @@ const styles = StyleSheet.create({
     color: "#cbd5e1",
     fontSize: 14,
     lineHeight: 20,
+  },
+  emergencyBox: {
+    borderColor: "rgba(248, 113, 113, 0.55)",
+    borderRadius: 8,
+    borderWidth: 1,
+    gap: 6,
+    marginTop: 4,
+    padding: 10,
+    backgroundColor: "rgba(127, 29, 29, 0.35)",
+  },
+  emergencyTitle: {
+    color: "#fecaca",
+    fontSize: 14,
+    fontWeight: "900",
+  },
+  emergencyText: {
+    color: "#fca5a5",
+    fontSize: 12,
+    fontWeight: "700",
+    lineHeight: 17,
+  },
+  emergencyCancelButton: {
+    alignSelf: "flex-start",
+    borderRadius: 6,
+    marginTop: 2,
+    paddingHorizontal: 12,
+    paddingVertical: 7,
+    backgroundColor: "rgba(248, 113, 113, 0.22)",
+  },
+  emergencyCancelText: {
+    color: "#fee2e2",
+    fontSize: 12,
+    fontWeight: "900",
   },
   panel: {
     borderWidth: 1,
@@ -932,6 +1229,12 @@ const styles = StyleSheet.create({
     fontSize: 11,
     fontWeight: "900",
   },
+  cameraLiveBadgeWarn: {
+    backgroundColor: "rgba(120, 53, 15, 0.82)",
+  },
+  cameraLiveTextWarn: {
+    color: "#fbbf24",
+  },
   cameraHud: {
     position: "absolute",
     left: 8,
@@ -990,5 +1293,56 @@ const styles = StyleSheet.create({
   },
   disabledButton: {
     opacity: 0.6,
+  },
+  cameraPill: {
+    borderColor: "rgba(103, 232, 249, 0.25)",
+  },
+  cameraButtonAction: {
+    color: "#94a3b8",
+    fontSize: 10,
+    fontWeight: "800",
+    marginTop: 4,
+  },
+  metricMuted: {
+    color: "#64748b",
+  },
+  openSettingsButton: {
+    alignSelf: "flex-start",
+    borderRadius: 6,
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+    backgroundColor: "rgba(8, 145, 178, 0.22)",
+  },
+  openSettingsText: {
+    color: "#67e8f9",
+    fontSize: 13,
+    fontWeight: "800",
+  },
+  cameraToggleButton: {
+    marginTop: 8,
+    borderRadius: 6,
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+    backgroundColor: "rgba(8, 145, 178, 0.3)",
+    alignItems: "center",
+  },
+  cameraToggleButtonText: {
+    color: "#67e8f9",
+    fontSize: 12,
+    fontWeight: "800",
+  },
+  cameraFloatingToggleButton: {
+    position: "absolute",
+    right: 8,
+    top: 8,
+    borderRadius: 6,
+    paddingHorizontal: 8,
+    paddingVertical: 4,
+    backgroundColor: "rgba(15, 23, 42, 0.76)",
+  },
+  cameraFloatingToggleText: {
+    color: "#e2e8f0",
+    fontSize: 11,
+    fontWeight: "900",
   },
 });
