@@ -4,6 +4,10 @@ export type FusionScoreInput = {
   eyeScore: number;
   gripScore: number;
   yawnScore: number;
+  /** false when camera is off or no frames received yet */
+  cameraAvailable?: boolean;
+  /** false when grip sensor is not connected */
+  gripAvailable?: boolean;
 };
 
 export type FusionScoreResult = FusionScoreInput & {
@@ -30,6 +34,8 @@ export function computeFusionScore({
   eyeScore,
   gripScore,
   yawnScore,
+  cameraAvailable = true,
+  gripAvailable = true,
 }: FusionScoreInput): FusionScoreResult {
   const normalizedEyeScore = clamp01(eyeScore);
   const normalizedYawnScore = clamp01(yawnScore);
@@ -37,16 +43,29 @@ export function computeFusionScore({
   const cameraScore =
     EYE_CAMERA_WEIGHT * normalizedEyeScore +
     YAWN_CAMERA_WEIGHT * normalizedYawnScore;
-  let finalScore =
-    CAMERA_FUSION_WEIGHT * cameraScore +
-    GRIP_FUSION_WEIGHT * normalizedGripScore;
 
-  if (normalizedEyeScore > 0.7) {
+  // Redistribute weights: if one source is unavailable the other takes 100%
+  let cameraWeight = CAMERA_FUSION_WEIGHT;
+  let gripWeight = GRIP_FUSION_WEIGHT;
+  if (!cameraAvailable && gripAvailable) {
+    cameraWeight = 0;
+    gripWeight = 1;
+  } else if (cameraAvailable && !gripAvailable) {
+    cameraWeight = 1;
+    gripWeight = 0;
+  }
+
+  let finalScore = cameraWeight * cameraScore + gripWeight * normalizedGripScore;
+
+  // Eye closure bonus
+  if (cameraAvailable && normalizedEyeScore > 0.7) {
     finalScore += 0.1;
   }
 
-  if (normalizedEyeScore > 0.5 && normalizedYawnScore > 0.5) {
-    finalScore += 0.1;
+  // Yawning is a strong acute signal — override so it can reach the DROWSY
+  // threshold on its own (pure weighted contribution only reaches ~0.3).
+  if (cameraAvailable && normalizedYawnScore > 0.5) {
+    finalScore = Math.max(finalScore, DROWSY_THRESHOLD + 0.05);
   }
 
   finalScore = clamp01(finalScore);

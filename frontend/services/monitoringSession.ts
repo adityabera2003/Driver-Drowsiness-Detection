@@ -187,10 +187,16 @@ const persistMonitoringSession = async () => {
 
 const updateScore = (reasonHint?: string, recordSample = false) => {
   const previousStatus = monitoringSessionState.driverStatus;
+  const cameraAvailable =
+    monitoringSessionState.cameraEnabled &&
+    Boolean(monitoringSessionState.lastFrameAt);
+  const gripAvailable = monitoringSessionState.steeringConnected;
   const scoreResult = computeFusionScore({
     eyeScore: monitoringSessionState.eyeScore,
     gripScore: monitoringSessionState.gripScore,
     yawnScore: monitoringSessionState.yawnScore,
+    cameraAvailable,
+    gripAvailable,
   });
   const weightedScore = scoreResult.finalScore;
   const tripActive = Boolean(monitoringSessionState.tripStartedAt);
@@ -209,6 +215,10 @@ const updateScore = (reasonHint?: string, recordSample = false) => {
     drowsyEvents += 1;
     lastAlertAt = now;
     lastAlertReason = reasonHint ?? "Drowsiness threshold exceeded";
+  }
+
+  if (scoreResult.status !== "DROWSY") {
+    lastAlertReason = null;
   }
 
   monitoringSessionState = {
@@ -242,6 +252,19 @@ const resetLiveState = () => {
     lastFrameAt: null,
     perclos: 0,
     weightedScore: 0,
+    yawning: false,
+    yawnScore: 0,
+  };
+};
+
+const resetCameraState = () => {
+  monitoringSessionState = {
+    ...monitoringSessionState,
+    alertActive: false,
+    cameraScore: 0,
+    eyeScore: 0,
+    lastFrameAt: null,
+    perclos: 0,
     yawning: false,
     yawnScore: 0,
   };
@@ -363,10 +386,11 @@ export const onFrame = (frame: MonitoringFrameResult) => {
     monitoringSessionState.eyeScore,
     frame.eyeClosed ? 1 : 0,
   );
-  const yawnScore = smoothScore(
-    monitoringSessionState.yawnScore,
-    frame.yawning ? 1 : 0,
-  );
+  // Yawning is brief — spike immediately to 0.7 so the scoring override fires
+  // on the first detected frame rather than waiting for smoothing to accumulate.
+  const yawnScore = frame.yawning
+    ? Math.max(monitoringSessionState.yawnScore, 0.7)
+    : smoothScore(monitoringSessionState.yawnScore, 0);
 
   monitoringSessionState = {
     ...monitoringSessionState,
@@ -408,8 +432,11 @@ export const setSteeringConnected = (steeringConnected: boolean) => {
   monitoringSessionState = {
     ...monitoringSessionState,
     steeringConnected,
+    gripScore: steeringConnected ? monitoringSessionState.gripScore : 0,
+    gripTelemetry: steeringConnected ? monitoringSessionState.gripTelemetry : null,
   };
 
+  updateScore();
   emitChange();
 };
 
@@ -424,9 +451,14 @@ export const setCameraEnabled = (cameraEnabled: boolean) => {
   };
 
   if (!cameraEnabled) {
-    resetLiveState();
+    resetCameraState();
   }
 
+  updateScore(
+    !cameraEnabled && monitoringSessionState.gripScore >= 0.5
+      ? "Grip force detected drowsiness"
+      : undefined,
+  );
   emitChange();
   void persistMonitoringSession();
 };

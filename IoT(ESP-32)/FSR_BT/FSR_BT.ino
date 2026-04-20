@@ -9,10 +9,12 @@
 #define CHARACTERISTIC_UUID "abcd1234-5678-1234-5678-123456789abc"
 
 // ================= CONFIG =================
+const int SERIAL_BAUD = 115200;
 const int WINDOW_SIZE = 30;
 
 const int HAND_THRESHOLD = 20;       // detect hand presence
 const int HAND_OFF_DELAY = 1500;     // ms (important fix)
+const int DEBUG_INTERVAL = 500;      // ms, keeps Serial Monitor visibly alive
 
 const float DROP_THRESHOLD = 25.0;
 const float VAR_THRESHOLD = 45.0;
@@ -31,6 +33,7 @@ float smoothed = 0;
 float lastStable = 0;
 
 unsigned long handOffStart = 0;
+unsigned long lastDebugPrint = 0;
 
 BLECharacteristic* characteristic;
 bool connected = false;
@@ -49,6 +52,11 @@ void addToWindow(int val) {
   window[indexPtr] = val;
   indexPtr = (indexPtr + 1) % WINDOW_SIZE;
   if (count < WINDOW_SIZE) count++;
+}
+
+void resetWindow() {
+  indexPtr = 0;
+  count = 0;
 }
 
 void getStats(int &minV, int &maxV, float &avg) {
@@ -82,9 +90,17 @@ int computeFatigue(float drop, float varPercent) {
 
 // ================= SETUP =================
 void setup() {
-  Serial.begin(115200);
-  analogReadResolution(12);
+  Serial.begin(SERIAL_BAUD);
+  delay(1000);
+  Serial.println();
+  Serial.println("SafeDrive booting...");
+  Serial.println("Serial OK. Set Serial Monitor baud to 115200.");
 
+  pinMode(FSR_PIN, INPUT);
+  analogReadResolution(12);
+  analogSetPinAttenuation(FSR_PIN, ADC_11db);
+
+  Serial.println("Starting BLE...");
   BLEDevice::init("SafeDrive");
 
   BLEServer* server = BLEDevice::createServer();
@@ -100,9 +116,14 @@ void setup() {
   characteristic->addDescriptor(new BLE2902());
 
   service->start();
-  BLEDevice::getAdvertising()->start();
+  BLEAdvertising* advertising = BLEDevice::getAdvertising();
+  advertising->addServiceUUID(SERVICE_UUID);
+  advertising->setScanResponse(true);
+  advertising->setMinPreferred(0x06);
+  advertising->setMaxPreferred(0x12);
+  advertising->start();
 
-  Serial.println("🚀 SafeDrive Ready...");
+  Serial.println("SafeDrive Ready. Waiting for grip input...");
 }
 
 // ================= LOOP =================
@@ -110,7 +131,7 @@ void loop() {
 
   int raw = analogRead(FSR_PIN);
 
-  // 🔵 Smooth signal
+  // Smooth signal
   smoothed = 0.8 * smoothed + 0.2 * raw;
   int val = (int)smoothed;
 
@@ -124,11 +145,20 @@ void loop() {
     // confirm hand off only after delay
     if (millis() - handOffStart > HAND_OFF_DELAY) {
       if (handOn) {
-        Serial.println("👋 Hands OFF (confirmed)");
+        Serial.println("Hands OFF (confirmed)");
       }
       handOn = false;
-      count = 0;
+      resetWindow();
       baselineSet = false;
+
+      if (millis() - lastDebugPrint >= DEBUG_INTERVAL) {
+        lastDebugPrint = millis();
+        Serial.print("No hand detected | Raw:");
+        Serial.print(raw);
+        Serial.print(" Smoothed:");
+        Serial.println(val);
+      }
+
       delay(50);
       return;
     }
@@ -139,9 +169,9 @@ void loop() {
 
     if (!handOn) {
       handOn = true;
-      count = 0;
+      resetWindow();
       baselineSet = false;
-      Serial.println("✋ Hand detected → Calibrating...");
+      Serial.println("Hand detected - Calibrating...");
     }
   }
 
@@ -168,13 +198,13 @@ void loop() {
 
     // Prevent weak calibration
     if (baseline < 300) {
-      Serial.println("⚠️ Grip too weak → recalibrate!");
+      Serial.println("Grip too weak - recalibrate!");
       baselineSet = false;
-      count = 0;
+      resetWindow();
       return;
     }
 
-    Serial.print("✅ Baseline set: ");
+    Serial.print("Baseline set: ");
     Serial.println(baseline);
   }
 
@@ -212,7 +242,7 @@ void loop() {
   int fatigue = computeFatigue(drop, varPercent);
 
   // ================= OUTPUT =================
-  Serial.print(isDrowsy ? "🔴 " : "🟢 ");
+  Serial.print(isDrowsy ? "DROWSY " : "ALERT ");
   Serial.print("Grip:");
   Serial.print(val);
 
@@ -234,7 +264,7 @@ void loop() {
   }
 
   Serial.print(" | ");
-  Serial.println(isDrowsy ? "⚠️ DROWSY" : "✅ ALERT");
+  Serial.println(isDrowsy ? "DROWSY" : "ALERT");
 
   // ================= UPDATE STABLE =================
   if (abs(val - lastStable) < 50) {

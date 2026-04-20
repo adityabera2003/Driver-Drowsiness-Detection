@@ -10,6 +10,13 @@ import {
 const SERVICE_UUID = "12345678-1234-1234-1234-123456789abc";
 const CHARACTERISTIC_UUID = "abcd1234-5678-1234-5678-123456789abc";
 const TARGET_DEVICE_NAME = "SafeDrive";
+const SCAN_TIMEOUT_MS = 15000;
+const REQUEST_MTU = 185;
+
+export type PermissionResult = {
+  granted: boolean;
+  permanentlyDenied: boolean;
+};
 
 export type BleDriverState = "ALERT" | "DROWSY" | "UNKNOWN";
 
@@ -35,7 +42,27 @@ function decodeBase64(value: string) {
     return globalThis.atob(value);
   }
 
-  throw new Error("Base64 decoder is not available in this runtime.");
+  const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  let output = "";
+  let buffer = 0;
+  let bits = 0;
+
+  for (const char of value.replace(/=+$/, "")) {
+    const index = alphabet.indexOf(char);
+    if (index < 0) {
+      continue;
+    }
+
+    buffer = (buffer << 6) | index;
+    bits += 6;
+
+    if (bits >= 8) {
+      bits -= 8;
+      output += String.fromCharCode((buffer >> bits) & 0xff);
+    }
+  }
+
+  return output;
 }
 
 function parseNumericValue(value: string | undefined) {
@@ -129,11 +156,14 @@ class SafeDriveBleService {
   private manager = new BleManager();
   private connectedDevice: Device | null = null;
   private notificationSubscription: Subscription | null = null;
+  private disconnectSubscription: Subscription | null = null;
 
-  async requestPermissions() {
+  async requestPermissions(): Promise<PermissionResult> {
     if (Platform.OS !== "android") {
-      return true;
+      return { granted: true, permanentlyDenied: false };
     }
+
+    const { RESULTS } = PermissionsAndroid;
 
     if (Platform.Version >= 31) {
       const result = await PermissionsAndroid.requestMultiple([
@@ -142,16 +172,44 @@ class SafeDriveBleService {
         PermissionsAndroid.PERMISSIONS.ACCESS_FINE_LOCATION,
       ]);
 
-      return Object.values(result).every(
-        (status) => status === PermissionsAndroid.RESULTS.GRANTED,
-      );
+      const statuses = Object.values(result);
+      return {
+        granted: statuses.every((s) => s === RESULTS.GRANTED),
+        permanentlyDenied: statuses.some((s) => s === RESULTS.NEVER_ASK_AGAIN),
+      };
     }
 
     const locationStatus = await PermissionsAndroid.request(
       PermissionsAndroid.PERMISSIONS.ACCESS_FINE_LOCATION,
     );
 
-    return locationStatus === PermissionsAndroid.RESULTS.GRANTED;
+    return {
+      granted: locationStatus === RESULTS.GRANTED,
+      permanentlyDenied: locationStatus === RESULTS.NEVER_ASK_AGAIN,
+    };
+  }
+
+  async isBluetoothEnabled(): Promise<boolean> {
+    const state = await this.manager.state();
+    return state === State.PoweredOn;
+  }
+
+  async requestBluetoothEnable(): Promise<boolean> {
+    if (await this.isBluetoothEnabled()) {
+      return true;
+    }
+
+    if (Platform.OS !== "android") {
+      return false;
+    }
+
+    try {
+      await this.manager.enable();
+      await this.waitForPoweredOn();
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   async waitForPoweredOn() {
@@ -170,7 +228,7 @@ class SafeDriveBleService {
 
       setTimeout(() => {
         subscription.remove();
-        reject(new Error("Bluetooth is not powered on."));
+        reject(new Error("Bluetooth is not powered on. Please enable Bluetooth and try again."));
       }, 10000);
     });
   }
@@ -181,6 +239,8 @@ class SafeDriveBleService {
 
     return new Promise<Device>((resolve, reject) => {
       let settled = false;
+      let lastConnectError: string | null = null;
+      const connectingDeviceIds = new Set<string>();
 
       const finish = (callback: () => void) => {
         if (settled) {
@@ -192,6 +252,21 @@ class SafeDriveBleService {
         callback();
       };
 
+      const isSafeDriveDevice = (device: Device) => {
+        const advertisedName = (device.name ?? device.localName ?? "").trim();
+        const advertisedServices = device.serviceUUIDs ?? [];
+        const advertisesService = advertisedServices.some(
+          (uuid) => uuid.toLowerCase() === SERVICE_UUID.toLowerCase(),
+        );
+
+        return (
+          advertisedName.toLowerCase() === TARGET_DEVICE_NAME.toLowerCase() ||
+          advertisesService
+        );
+      };
+
+      // Scan all devices — many embedded BLE chips don't advertise the service
+      // UUID or local name consistently, so we accept either signal.
       this.manager.startDeviceScan(
         null,
         { allowDuplicates: false },
@@ -201,49 +276,80 @@ class SafeDriveBleService {
             return;
           }
 
-          if (!device?.name || device.name !== TARGET_DEVICE_NAME) {
+          if (!device) {
             return;
           }
 
+          if (!isSafeDriveDevice(device) || connectingDeviceIds.has(device.id)) {
+            return;
+          }
+
+          connectingDeviceIds.add(device.id);
+
           try {
-            const connected = await device.connect();
+            const connected = await device.connect({
+              autoConnect: false,
+              requestMTU: REQUEST_MTU,
+              timeout: 15000,
+            });
             await connected.discoverAllServicesAndCharacteristics();
+            await connected.characteristicsForService(SERVICE_UUID);
             this.connectedDevice = connected;
             finish(() => resolve(connected));
           } catch (connectError) {
-            const message =
+            lastConnectError =
               connectError instanceof Error
                 ? connectError.message
                 : "Unable to connect to SafeDrive.";
-            finish(() => reject(new Error(message)));
+            connectingDeviceIds.delete(device.id);
           }
         },
       );
 
       setTimeout(() => {
         finish(() =>
-          reject(new Error("SafeDrive device not found. Make sure BLE is enabled.")),
+          reject(
+            new Error(
+              lastConnectError ??
+                "SafeDrive not found. Make sure the ESP32 is powered on and within range, then try again.",
+            ),
+          ),
         );
-      }, 12000);
+      }, SCAN_TIMEOUT_MS);
     });
   }
 
   subscribeToTelemetry(
     onTelemetry: (telemetry: BleTelemetry) => void,
     onError: (message: string) => void,
+    onDisconnected?: () => void,
   ) {
     if (!this.connectedDevice) {
       throw new Error("No BLE device connected.");
     }
 
     this.notificationSubscription?.remove();
+    this.disconnectSubscription?.remove();
+
+    // Register a dedicated disconnect listener so the hook can react to drops
+    // that happen outside the characteristic monitor (e.g., device powered off).
+    if (onDisconnected) {
+      this.disconnectSubscription = this.manager.onDeviceDisconnected(
+        this.connectedDevice.id,
+        () => onDisconnected(),
+      );
+    }
 
     this.notificationSubscription = this.connectedDevice.monitorCharacteristicForService(
       SERVICE_UUID,
       CHARACTERISTIC_UUID,
       (error, characteristic) => {
         if (error) {
-          onError(error.message);
+          // Disconnect errors are surfaced via onDeviceDisconnected above;
+          // only forward errors that look like genuine communication failures.
+          if (!error.message.toLowerCase().includes("disconnect")) {
+            onError(error.message);
+          }
           return;
         }
 
@@ -266,6 +372,8 @@ class SafeDriveBleService {
     );
 
     return () => {
+      this.disconnectSubscription?.remove();
+      this.disconnectSubscription = null;
       this.notificationSubscription?.remove();
       this.notificationSubscription = null;
     };
@@ -277,6 +385,8 @@ class SafeDriveBleService {
 
   async disconnect() {
     this.stopScan();
+    this.disconnectSubscription?.remove();
+    this.disconnectSubscription = null;
     this.notificationSubscription?.remove();
     this.notificationSubscription = null;
 
@@ -287,14 +397,14 @@ class SafeDriveBleService {
     try {
       await this.connectedDevice.cancelConnection();
     } catch {
-      // Ignore disconnect failures when the peripheral is already gone.
+      // Ignore — peripheral may already be gone.
     } finally {
       this.connectedDevice = null;
     }
   }
 
   destroy() {
-    this.disconnect();
+    void this.disconnect();
     this.manager.destroy();
   }
 }
