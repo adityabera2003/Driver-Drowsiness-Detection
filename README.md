@@ -246,16 +246,10 @@ IoT(ESP-32)/FSR_BT/FSR_BT.ino
 - Add multilingual voice alerts for broader accessibility.
 - Expand testing with more real-world driving scenarios.
 
-## 👥 Contributors
-
-| Name | Role |
-| --- | --- |
-| <Your Name> | Project Developer |
-| <Guide / Mentor Name> | Project Guide |
 
 ## 📄 License
 
-This project is created for academic and portfolio purposes. Add a `LICENSE` file before using, distributing, or modifying the project outside its academic context.
+This project was developed as part of my B.Tech final-year project at Sister Nivedita University. It is shared publicly for learning, demonstration, and portfolio purposes. Please do not copy, redistribute, or use this code commercially without prior permission.
 
 ## 🙏 Acknowledgements
 
