@@ -41,7 +41,7 @@ The mobile application monitors facial indicators such as eye closure and yawnin
 
 ## 🏗️ System Architecture
 
-![Architecture](docs/architecture.png)
+![Architecture](images/architecture.png)
 
 The system follows a hybrid architecture:
 
@@ -111,7 +111,7 @@ Install the following tools before running the project:
 ### Clone the Repository
 
 ```bash
-git clone https://github.com/<your-username>/<your-repository-name>.git
+git clone https://github.com/adityabera2003/Driver-Drowsiness-Detection.git
 cd Driver-Drowsiness-Detection
 ```
 
@@ -231,13 +231,9 @@ IoT(ESP-32)/FSR_BT/FSR_BT.ino
 
 ## 🖼️ Screenshots
 
-| Dashboard | Monitoring |
+| Dashboard | History |
 | --- | --- |
-| ![Dashboard](docs/dashboard.png) | ![Monitoring](docs/monitoring.png) |
-
-| History | Alerts |
-| --- | --- |
-| ![History](docs/history.png) | ![Alerts](docs/alerts.png) |
+| ![Dashboard](images/dashboard.jpg) | ![History](images/history.jpg) |
 
 ## 🔮 Future Enhancements
 
